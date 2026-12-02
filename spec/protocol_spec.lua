@@ -203,8 +203,16 @@ describe("Protocol utf8_substr and URL builders", function()
     end)
 
     it("upgrades cover URLs to the t9 token", function()
+        -- Ported from upstream cc100e0 (2026-10-02, PR #186): small covers
+        -- use the /s_ token; normalize it to t9_ as well.
         assert.equals("https://wered.127.net/t9_x.jpg",
             (P().normalize_cover_url("https://wered.127.net/t7_x.jpg")))
+        assert.equals("https://wered.127.net/t9_x.jpg",
+            (P().normalize_cover_url("https://wered.127.net/s_x.jpg")))
+        assert.equals("https://wered.127.net/t9_x.jpg",
+            (P().normalize_cover_url("https://wered.127.net/t6_x.jpg")))
+        assert.equals("https://wered.127.net/t9_x.jpg",
+            (P().normalize_cover_url("https://wered.127.net/t12_x.jpg")))
         assert.equals("https://wered.127.net/t9_x.jpg",
             (P().normalize_cover_url("https://wered.127.net/t9_x.jpg")))
         assert.equals("plain.jpg", (P().normalize_cover_url("plain.jpg")))

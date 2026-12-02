@@ -282,11 +282,13 @@ function WeRead.mp_reader_url(book_id)
 end
 
 --- Upgrade WeRead CDN cover URLs to the higher-resolution t9 token.
+-- Ported from upstream cc100e0 (2026-10-02, PR #186): small covers use the
+-- /s_ token; normalize it to t9_ as well.
 function WeRead.normalize_cover_url(url)
     if type(url) ~= "string" or url == "" then
         return url
     end
-    return url:gsub("/t%d+_", "/t9_")
+    return (url:gsub("/t%d+_", "/t9_"):gsub("/s_", "/t9_"))
 end
 
 return WeRead
