@@ -79,3 +79,74 @@ describe("PositionMapper.fraction_to_percent (W-3)", function()
         assert.equals(0, PM.fraction_to_percent("not-a-number"))
     end)
 end)
+
+-- Ported from upstream 81e139a (2026-09-19): the full-book branch binary-
+-- searches the nondecreasing cumulative word counts instead of a linear
+-- scan, and local_to_remote accepts options.catalog so callers can reuse a
+-- prebuilt catalog (progress_sync caches it in document_context).
+describe("PositionMapper.local_to_remote binary search and catalog reuse (81e139a port)", function()
+    local BOUNDARY_CHAPTERS = {
+        { chapterUid = "b1", chapterIdx = 1, wordCount = 10000 },
+        { chapterUid = "b2", chapterIdx = 2, wordCount = 0 },
+        { chapterUid = "b3", chapterIdx = 3, wordCount = 10000 },
+    }
+
+    it("skips an empty chapter exactly on the target boundary", function()
+        -- target = 10000: b1 ends exactly at it, b2 is empty on it, so the
+        -- first end strictly after the target is b3.
+        local position = PM.local_to_remote(BOUNDARY_CHAPTERS, 0.5, { is_full_book = true })
+        assert.equals("b3", position.chapter_uid)
+    end)
+
+    it("falls back to the last non-empty chapter at the end of the book", function()
+        local position = PM.local_to_remote(BOUNDARY_CHAPTERS, 1, { is_full_book = true })
+        assert.equals("b3", position.chapter_uid)
+        assert.equals(10000, position.chapter_offset)
+    end)
+
+    it("reuses a prebuilt catalog passed via options.catalog", function()
+        local map = PM.catalog(BOUNDARY_CHAPTERS)
+        local direct = PM.local_to_remote(BOUNDARY_CHAPTERS, 0.75, { is_full_book = true })
+        -- chapters are ignored when a catalog is supplied, proving the
+        -- caller may pass any value there (progress_sync passes a stale
+        -- document's chapters and the cached catalog).
+        local reused = PM.local_to_remote({ not_a_chapter_list = true }, 0.75,
+            { is_full_book = true, catalog = map })
+        assert.equals(direct.chapter_uid, reused.chapter_uid)
+        assert.equals(direct.percent, reused.percent)
+        assert.equals(direct.chapter_offset, reused.chapter_offset)
+    end)
+
+    it("matches the linear reference over a 200-chapter catalog", function()
+        local many = {}
+        for i = 1, 200 do
+            many[i] = {
+                chapterUid = string.format("c%03d", i),
+                chapterIdx = i,
+                wordCount = 100 + (i % 7) * 10,
+            }
+        end
+        -- The pre-81e139a linear scan, kept here as the reference semantics
+        -- the binary search must reproduce exactly.
+        local function expected_uid(fraction)
+            local total = 0
+            for _, ch in ipairs(many) do total = total + ch.wordCount end
+            local target = fraction * total
+            local before = 0
+            for _, ch in ipairs(many) do
+                local after = before + ch.wordCount
+                if ch.wordCount > 0 and target < after then
+                    return ch.chapterUid
+                end
+                before = after
+            end
+            for i = #many, 1, -1 do
+                if many[i].wordCount > 0 then return many[i].chapterUid end
+            end
+        end
+        for _, fraction in ipairs({ 0.0, 0.2199, 0.5, 0.737, 0.999, 1.0 }) do
+            local position = PM.local_to_remote(many, fraction, { is_full_book = true })
+            assert.equals(expected_uid(fraction), position.chapter_uid)
+        end
+    end)
+end)

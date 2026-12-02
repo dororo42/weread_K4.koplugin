@@ -208,11 +208,13 @@ function ProgressSync:capture_local()
     local chapters
     local current_chapter
     local is_full_book
+    local position_catalog
     if cached and cached.book_id == book_id and cached.path == path then
         book = cached.book
         chapters = cached.chapters
         current_chapter = cached.current_chapter
         is_full_book = cached.is_full_book
+        position_catalog = cached.position_catalog
     else
         book = self.get_book(book_id)
         if type(book) ~= "table" then return nil, "book_not_found" end
@@ -223,12 +225,17 @@ function ProgressSync:capture_local()
         local _
         _, current_chapter, is_full_book =
             self.get_file_context(book, path)
+        -- Ported from upstream 81e139a (2026-09-19): cache the prebuilt
+        -- catalog in document_context so the per-tick capture path stops
+        -- rebuilding it on every read-report tick.
+        position_catalog = PositionMapper.catalog(chapters)
         self.document_context = {
             book_id = book_id,
             book = book,
             chapters = chapters,
             current_chapter = current_chapter,
             is_full_book = is_full_book == true,
+            position_catalog = position_catalog,
             path = path,
         }
     end
@@ -239,6 +246,7 @@ function ProgressSync:capture_local()
         fraction,
         {
             is_full_book = is_full_book == true,
+            catalog = position_catalog,
             current_chapter_uid = current_chapter
                 and (current_chapter.chapterUid or current_chapter.chapterId),
             summary = book.summary or book.title or "",

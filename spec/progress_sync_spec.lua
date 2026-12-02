@@ -528,3 +528,79 @@ describe("progress_sync reopen continuity (W-1)", function()
         assert.is_true(persisted)
     end)
 end)
+
+-- Ported from upstream 81e139a (2026-09-19): capture_local caches the
+-- prebuilt position catalog in document_context and forwards it to
+-- PositionMapper.local_to_remote on every capture, so the per-tick read
+-- report path stops rebuilding the catalog each time.
+describe("progress_sync.capture_local position_catalog cache (81e139a port)", function()
+    local CHAPTERS = {
+        { chapterUid = "u1", chapterIdx = 1, wordCount = 10000 },
+        { chapterUid = "u2", chapterIdx = 2, wordCount = 20000 },
+    }
+    local BOOK = { bookId = "b1", title = "t", summary = "s" }
+
+    local function make_self(opts)
+        return {
+            document_context = nil,
+            detect_book = function() return "b1" end,
+            get_document = function() return { file = "/path/book.epub" } end,
+            get_book = function()
+                opts.book_calls = opts.book_calls + 1
+                return BOOK
+            end,
+            get_chapters = function()
+                opts.chapter_calls = opts.chapter_calls + 1
+                return CHAPTERS
+            end,
+            get_file_context = function()
+                return {}, { chapterUid = "u2" }, true
+            end,
+            _local_fraction = function() return 0.25 end,
+            now = function() return 1234 end,
+        }
+    end
+
+    it("builds the catalog once and reuses it across captures", function()
+        local opts = { book_calls = 0, chapter_calls = 0 }
+        local obj = make_self(opts)
+        -- Spy the mapper lazily in the run phase; restore before returning
+        -- so the shared module table stays clean for later specs.
+        local PM = require("weread.lib.position_mapper")
+        local orig = PM.local_to_remote
+        local seen = {}
+        PM.local_to_remote = function(chapters, fraction, options)
+            seen[#seen + 1] = options
+            return orig(chapters, fraction, options)
+        end
+        local ok, err = pcall(function()
+            -- full book of 30000 words at fraction 0.25 → chapter u1
+            local pos1 = PS.capture_local(obj)
+            assert.equals("u1", pos1.chapter_uid)
+            assert.equals(25, pos1.percent)
+            local pos2 = PS.capture_local(obj)
+            assert.equals("u1", pos2.chapter_uid)
+        end)
+        PM.local_to_remote = orig
+        assert.is_true(ok, err)
+        assert.equals(1, opts.book_calls)
+        assert.equals(1, opts.chapter_calls)
+        assert.equals(2, #seen)
+        assert.is_table(seen[1].catalog)
+        assert.is_true(seen[1].catalog == seen[2].catalog)
+        assert.is_true(obj.document_context.position_catalog == seen[2].catalog)
+    end)
+
+    it("rebuilds the catalog when the document changes", function()
+        local opts = { book_calls = 0, chapter_calls = 0 }
+        local obj = make_self(opts)
+        local first = PS.capture_local(obj)
+        assert.equals("u1", first.chapter_uid)
+        local old_catalog = obj.document_context.position_catalog
+        obj.get_document = function() return { file = "/path/other.epub" } end
+        PS.capture_local(obj)
+        assert.equals(2, opts.chapter_calls)
+        assert.is_true(obj.document_context.position_catalog ~= nil)
+        assert.is_true(obj.document_context.position_catalog ~= old_catalog)
+    end)
+end)
