@@ -3,6 +3,18 @@
 本文件记录微信读书 KOReader 插件（K4 分支）各版本的重要变更，条目采用中英双语，聚焦用户可见的功能与 Bug 修复。
 All notable changes are documented here in both Chinese and English, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v9.14] - 2026-12-02
+
+### Fixed / 修复
+
+- 封面 URL 归一化补 `/s_` token（port upstream cc100e0，PR #186）：小图封面源不再停留在低清 token，统一升级到 t9_；整本 EPUB 发布封面经同一 helper 同步受益。
+  Cover URL normalization now also maps the `/s_` token to `/t9_` (ported from upstream cc100e0, PR #186); small cover sources no longer stay low-resolution, and the full-book EPUB published cover benefits through the same helper.
+
+### Changed / 变更
+
+- 位置映射全书分支由逐章线性扫描改为二分查找，并支持 `options.catalog` 预构建目录复用（port upstream 81e139a，#170）：`capture_local` 将章节目录缓存进 `document_context`，read-report tick 不再每 30 秒重建目录（上游同项改造实测 2290.7ms → 119.8ms）。
+  The full-book branch of position mapping now binary-searches the nondecreasing cumulative word counts and accepts a prebuilt catalog via `options.catalog` (ported from upstream 81e139a, #170); `capture_local` caches the catalog in `document_context` so the per-tick read report stops rebuilding it (upstream measured 2290.7ms → 119.8ms for the same change).
+
 ## [v9.13] - 2026-11-15
 
 ### Added / 新增
