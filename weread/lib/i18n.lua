@@ -64,19 +64,11 @@ local zh = {
     ["Session expired: please re-login (scan the QR code)"] = "登录已过期：请重新扫码登录",
     ["Session: expired (re-login required)"] = "会话：已过期（需重新登录）",
     ["Session: active"] = "会话：正常",
-    ["Reporting paused after repeated failures; it resumes on network recovery or re-login."] = "连续失败已暂停上报，网络恢复或重新登录后自动继续（阅读时长不会丢失）。",
+    ["Reporting paused after repeated failures; it resumes on network recovery or re-login."] = "连续失败已暂停上报，网络恢复或重新登录后自动继续。",
     -- P1-C §六·3 (2026-09-18): short footer hint text (static display form).
     ["WeRead login expired"] = "微信读书登录已过期",
     ["Incorrect verification code."] = "验证码不正确。",
     ["Unknown login response"] = "未知登录响应",
-    -- B1 (2026-09-16): local reading ledger card.
-    ["Local reading ledger"] = "本地阅读账本",
-    ["Booked on device"] = "设备已记账",
-    ["Accepted by server (period)"] = "服务端已确认（本周期）",
-    ["Device has %1 more booked reading time than the server shows. Unsent backlog is normally drained automatically; a gap that keeps growing means reports are not getting through."] = "设备本地记账比服务端多 %1。未发送的时长通常会在联网后自动补报；若差距持续增大，说明上报通道没有打通。",
-    -- P1/P2 (2026-09-17): three-way ledger reconciliation (KOReader stats row + metric disclaimer).
-    ["KOReader statistics (all books, device metric)"] = "KOReader 统计（全部书籍·设备口径）",
-    ["These times come from different engines (WeRead server vs device-side) and are not expected to match; watch the gap's trend rather than its exact size."] = "本卡三方时长来自不同引擎（微信读书服务端 / 设备侧），数值不一致属正常；请关注差距的趋势而非绝对大小。",
     -- B5 (2026-09-16): captive portal classification for an empty login UID.
     ["The network appears to require authentication (captive portal). Check the WiFi you are connected to."] = "当前网络似乎需要网页认证（强制门户）。请检查所连接的 WiFi。",
     ["Enter the four-digit verification code shown on your phone."] = "请输入手机上显示的四位验证码。",
@@ -202,10 +194,9 @@ local zh = {
     ["Waiting"] = "等待中",
     ["Error"] = "错误",
     ["Reported: %1 times, last: %2"] = "已上报：%1 次，最近：%2",
-    ["Pending (offline): %1 min"] = "待补报（离线）：约 %1 分钟",
-    ["Draining offline backlog: %1 min"] = "补报中（离线待补）：约 %1 分钟",
     ["Last error: %1"] = "最近错误：%1",
     ["Only report when reading"] = "仅在阅读时上报",
+    ["Omit position in heartbeats"] = "心跳报文省略位置（默认关闭，兼容性考虑）",
     ["Select a book to report reading time"] = "选择一本书用于上报阅读时间",
     ["Target book set: %1"] = "已设置目标书籍：%1",
     ["Loading bookshelf..."] = "正在加载书架...",

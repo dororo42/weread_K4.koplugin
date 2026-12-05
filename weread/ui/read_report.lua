@@ -71,6 +71,18 @@ function M:getReadReportMenuItems()
             end,
         },
         {
+            text = _("Omit position in heartbeats"),
+            checked_func = function()
+                return self.settings:get("read_report").time_only_enabled == true
+            end,
+            callback = self:safeCallback(_("Omit position in heartbeats"), function()
+                local cur = self.settings:get("read_report")
+                cur.time_only_enabled = cur.time_only_enabled ~= true
+                self.settings:set("read_report", cur)
+                self.settings:flush()
+            end),
+        },
+        {
             text = _("Report status"),
             keep_menu_open = true,
             callback = self:safeCallback(_("Report status"), function()
@@ -124,20 +136,6 @@ function M:showReportStatus()
     local err = report_status.last_error or ""
     local msg = T(_("Report book: %1\nStatus: %2"), target, status)
         .. "\n" .. T(_("Reported: %1 times, last: %2"), tostring(count), last)
-    local backlog = report_status.backlog_seconds
-    if backlog and backlog > 30 then
-        -- Distinguish "actively draining" (online + running) from
-        -- "merely accumulated" (offline). The former means small
-        -- per-report increments are being sent right now; the latter
-        -- means the time is piling up and will drain once online.
-        local draining = report_status.running and state ~= "offline"
-        local backlog_min = tostring(math.floor(backlog / 60 + 0.5))
-        if draining then
-            msg = msg .. "\n" .. T(_("Draining offline backlog: %1 min"), backlog_min)
-        else
-            msg = msg .. "\n" .. T(_("Pending (offline): %1 min"), backlog_min)
-        end
-    end
     if report_status.blocked_code ~= nil then
         -- Per-book fatal rejection: the most actionable headline — the fix
         -- is switching books, not re-login or waiting.
@@ -152,10 +150,6 @@ function M:showReportStatus()
         -- P2-F: paused by the failure-streak breaker; say so explicitly.
         msg = _("Reporting paused after repeated failures; it resumes on network recovery or re-login.") .. "\n"
             .. msg
-    elseif (report_status.uncertain_count or 0) > 0 then
-        -- The last send's outcome is unknown (no confirmation arrived);
-        -- the window is dropped after a second unconfirmed attempt.
-        msg = _("Last report not confirmed; it will not be replayed.") .. "\n" .. msg
     end
     if err ~= "" then
         msg = msg .. "\n" .. T(_("Last error: %1"), err)
@@ -297,11 +291,7 @@ function M:loadReadStats(mode, base_time, old_view)
     self:showBusy(_("Loading reading statistics..."))
     self:runOnlineTask(_("Reading statistics"), function()
         local ok, data = pcall(function()
-            -- B1: pass the host's stats ledger (may be nil in early boot)
-            -- so the view can show the device-side booked total next to the
-            -- server's period total.
-            local ledger = self.read_report and self.read_report.ledger or nil
-            return ReadStats.fetch(self.client, mode, base_time, ledger)
+            return ReadStats.fetch(self.client, mode, base_time)
         end)
         self:closeBusy()
         if not ok then

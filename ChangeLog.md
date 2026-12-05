@@ -26,6 +26,14 @@ All notable changes are documented here in both Chinese and English, following [
 - 服务端按书致命错误码（-2003/-2008/-2030/-2040）现在会立即终止该书的下载任务与上报循环，并在状态页显示拒绝码；坏书不再拖住队列，换书后自动恢复。
   Per-book fatal server codes (-2003/-2008/-2030/-2040) now terminate that book's download job and report loop immediately and surface the code on the status page, so one rejected book no longer stalls the queue; opening another book recovers automatically.
 
+### 补充 / Addendum（2026-12-05，随本条目补充，不单独发版 / folded into this entry, no separate release）
+
+- 「心跳报文省略位置」改为默认关闭（兼容性考虑，新配置键 `read_report.time_only_enabled`）；需要时可手动开启。开启后，若服务端拒绝某本书的心跳报文，插件按书记住该结果并在后续改发完整报文。菜单新增对应开关项。
+  "Omit position in heartbeats" now defaults to off (for compatibility; new key `read_report.time_only_enabled`) and can be enabled manually. When enabled and the server refuses a book's heartbeat, the refusal is remembered per book and later reports fall back to the full payload. A matching menu toggle is added.
+
+- 阅读时长上报调整为实时直发：移除离线账本与持久化队列，上报失败或结果未确认的时段直接丢弃，不再落盘、不再开机补发、不再重放；稳态上报节奏仅保留 60 秒基数 + 毫秒级抖动。升级加载配置时，旧版本持久化的上报状态会被安全清除，不影响其它设置与进度同步功能。
+  Reading-time reporting is now real-time only: the offline ledger and persisted queue are removed, and a failed or unconfirmed report window is discarded outright (never written to disk, replayed on startup, or re-sent); the steady cadence is just the 60-second base plus jitter. Legacy persisted report state is safely cleared when the config is loaded on upgrade; other settings and progress sync are unaffected.
+
 ## [v9.14] - 2026-12-02
 
 ### Fixed / 修复
