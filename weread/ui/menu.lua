@@ -4,6 +4,7 @@ local ConfirmBox = require("ui/widget/confirmbox")
 local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
 local logger = require("weread.lib.logger")
+local Pacing = require("weread.lib.pacing")
 local UIManager = require("ui/uimanager")
 local WeRead = require("weread.lib.protocol")
 local FooterIndicator = require("weread.ui.footer_indicator")
@@ -304,6 +305,35 @@ function M:getSettingsMenuItems()
                 else
                     self:showTransientInfo(_(
                         "Safe mode disabled: whole-book download and chapter prefetch follow their own settings again. Bulk chapter requests may be rate-limited by the server."), 4)
+                end
+            end),
+        },
+        {
+            text = _("Request pacing"),
+            keep_menu_open = true,
+            check_callback_updates_menu = true,
+            checked_func = function()
+                return (self.settings:get("pacing") or {}).enabled ~= false
+            end,
+            callback = self:safeCallback(_("Request pacing"), function(touchmenu_instance)
+                local pacing = self.settings:get("pacing") or {}
+                if pacing.enabled == false then
+                    pacing.enabled = true
+                else
+                    pacing.enabled = false
+                end
+                self.settings:set("pacing", pacing)
+                self.settings:flush()
+                Pacing.set_enabled(pacing.enabled == true)
+                if touchmenu_instance then
+                    touchmenu_instance:updateItems()
+                end
+                if pacing.enabled then
+                    self:showTransientInfo(_(
+                        "Request pacing enabled: requests of the same kind keep a small gap, and a scope the server pushes back on cools down before requests resume."), 4)
+                else
+                    self:showTransientInfo(_(
+                        "Request pacing disabled: requests are dispatched without spacing or cooldowns."), 4)
                 end
             end),
         },

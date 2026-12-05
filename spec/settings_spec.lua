@@ -452,3 +452,33 @@ describe("Safe mode defaults", function()
         assert.equals(false, reopened:get("safe_mode").enabled)
     end)
 end)
+
+describe("Request pacing defaults", function()
+    it("defaults to enabled on fresh installs", function()
+        local settings = fresh_settings()
+        assert.equals(true, settings:get("pacing").enabled)
+    end)
+
+    it("serves the default for configs saved before the key existed", function()
+        local settings = fresh_settings({
+            cache = { download_book_images = true },
+        })
+        assert.equals(true, settings:get("pacing").enabled)
+    end)
+
+    it("respects an explicitly saved false", function()
+        local settings = fresh_settings({
+            pacing = { enabled = false },
+        })
+        assert.equals(false, settings:get("pacing").enabled)
+    end)
+
+    it("falls back to the default table on corrupted scalar values", function()
+        local settings = fresh_settings({
+            pacing = "on",
+        })
+        local pacing = settings:get("pacing")
+        assert.equals("table", type(pacing))
+        assert.equals(true, pacing.enabled)
+    end)
+end)

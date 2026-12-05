@@ -57,6 +57,13 @@ local defaults = {
         -- get() serves this default for configs saved before the key existed.
         enabled = true,
     },
+    pacing = {
+        -- Default-on: same-scope requests keep a small minimum gap, and a
+        -- scope that receives server pushback (429/499) cools down on a
+        -- 15/30/60/90s ladder before requests resume. Toggle under
+        -- Settings → Request pacing.
+        enabled = true,
+    },
     cache = {
         download_book_images = true,
         download_mp_images = false,

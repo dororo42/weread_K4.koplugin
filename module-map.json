@@ -122,6 +122,12 @@
         "spec/only_mode_spec.lua"
       ]
     },
+    "weread/lib/pacing.lua": {
+      "specs": [
+        "spec/pacing_spec.lua",
+        "spec/transport_spec.lua"
+      ]
+    },
     "weread/lib/plugin_util.lua": {
       "specs": [
         "spec/client_redirect_spec.lua",

@@ -12,6 +12,7 @@ local Migrations = require("weread.lib.migrations")
 local OnlyMode = require("weread.lib.only_mode")
 -- v9.1 (K4weread): default entry reopens the last-read WeRead book.
 local LastRead = require("weread.lib.last_read")
+local Pacing = require("weread.lib.pacing")
 local PluginUtil = require("weread.lib.plugin_util")
 local PositionMapper = require("weread.lib.position_mapper")
 local ProgressSync = require("weread.lib.progress_sync")
@@ -89,6 +90,10 @@ function WeReadPlugin:init()
     pcall(function()
         require("weread.lib.standby_guard").clearPreventScreenSaverResidue()
     end)
+    -- Restore the pacing master switch before any request can fire
+    -- (transport consults weread.lib.pacing on every dispatch).
+    local pacing_cfg = self.settings:get("pacing")
+    Pacing.set_enabled((pacing_cfg or {}).enabled ~= false)
     self.client = Client:new(self.settings)
     -- v4.0 (2.5): SQLite-backed offline index (shelf / book detail / catalog).
     -- Gracefully degrades to the existing file caches when lua-ljsqlite3 is

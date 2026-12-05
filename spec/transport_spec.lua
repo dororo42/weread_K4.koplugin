@@ -212,3 +212,112 @@ describe("weread.lib.transport deterministic selection", function()
         assert.equals(0, state.http_calls)
     end)
 end)
+
+-- Request pacing behind transport.request: short same-scope gaps are slept
+-- inline; cooldown-scale waits defer the request with a weread_pacing_wait
+-- token; non-weread URLs and a disabled switch skip pacing entirely.
+describe("weread.lib.transport request pacing hook", function()
+    local saved, state, http
+    before_each(function()
+        saved = {}
+        for _, name in ipairs(
+            { module_name, "weread.lib.k4tls", "socket.http", "weread.lib.pacing" }) do
+            saved[name] = { loaded = package.loaded[name], preload = package.preload[name] }
+            package.loaded[name] = nil
+        end
+        package.preload["weread.lib.k4tls"] = function()
+            return { is_available = function() return false end }
+        end
+        state = { http_calls = 0, sleeps = {} }
+        http = { request = function(_req)
+            state.http_calls = state.http_calls + 1
+            return 1, 200, {}, "OK"
+        end }
+        package.preload["socket.http"] = function() return http end
+    end)
+    after_each(function()
+        for name, previous in pairs(saved) do
+            package.loaded[name], package.preload[name] = previous.loaded, previous.preload
+        end
+        -- The restored pacing instance (shared with other specs) must come
+        -- back enabled and with clean state.
+        local ok, pacing = pcall(require, "weread.lib.pacing")
+        if ok and type(pacing) == "table" then
+            pacing.set_enabled(true)
+            pacing.reset()
+        end
+    end)
+
+    local function load_paced_transport()
+        local transport = require(module_name)
+        local pacing = require("weread.lib.pacing")
+        pacing.reset()
+        pacing.set_enabled(true)
+        local now = 1000000
+        pacing.now = function() return now end
+        pacing.set_now = function(value) now = value end
+        pacing.random = function() return 0.5 end
+        pacing.sleep = function(seconds)
+            table.insert(state.sleeps, seconds)
+        end
+        return transport, pacing
+    end
+
+    it("defers requests while the scope cooldown exceeds the inline ceiling", function()
+        local transport, pacing = load_paced_transport()
+        pacing.penalize_url("https://weread.qq.com/web/book/read")
+        local first, err = transport.request(
+            { url = "https://weread.qq.com/web/book/read" })
+        assert.is_nil(first)
+        assert.equals("weread_pacing_wait:15.000:report", err)
+        assert.equals(0, state.http_calls)
+        assert.equals(0, #state.sleeps)
+        -- The slot is left untouched: the retry defers again unchanged.
+        local first2, err2 = transport.request(
+            { url = "https://weread.qq.com/web/book/read" })
+        assert.is_nil(first2)
+        assert.equals("weread_pacing_wait:15.000:report", err2)
+        assert.equals(0, state.http_calls)
+        -- Past the cooldown the request dispatches immediately.
+        pacing.set_now(1000015)
+        local first3 = transport.request(
+            { url = "https://weread.qq.com/web/book/read" })
+        assert.equals(1, first3)
+        assert.equals(1, state.http_calls)
+    end)
+
+    it("sleeps through short same-scope gaps inline", function()
+        local transport = load_paced_transport()
+        local read_url = "https://weread.qq.com/web/book/read"
+        assert.equals(1, transport.request({ url = read_url }))
+        assert.equals(1, transport.request({ url = read_url }))
+        -- spacing 0.35 + jitter 0.5*0.25 = 0.475 (deterministic random stub);
+        -- the slot arithmetic carries a 1e6 whole-seconds part, so compare
+        -- with a tolerance.
+        assert.is_true(math.abs(state.sleeps[1] - (0.35 + 0.5 * 0.25)) < 1e-6)
+        assert.equals(2, state.http_calls)
+        -- A different scope never waits on the report bucket (fresh bucket,
+        -- wait 0, no sleep call at all).
+        local slept_before = #state.sleeps
+        assert.equals(1, transport.request(
+            { url = "https://weread.qq.com/web/book/chapterInfos" }))
+        assert.equals(slept_before, #state.sleeps)
+        assert.equals(3, state.http_calls)
+    end)
+
+    it("skips pacing for non-weread urls and when disabled", function()
+        local transport, pacing = load_paced_transport()
+        local mock_url = "http://127.0.0.1:4321/web/book/read"
+        assert.equals(1, transport.request({ url = mock_url }))
+        assert.equals(1, transport.request({ url = mock_url }))
+        assert.equals(2, state.http_calls)
+        assert.equals(0, #state.sleeps)
+        pacing.set_enabled(false)
+        assert.equals(1, transport.request(
+            { url = "https://weread.qq.com/web/book/read" }))
+        assert.equals(1, transport.request(
+            { url = "https://weread.qq.com/web/book/read" }))
+        assert.equals(4, state.http_calls)
+        assert.equals(0, #state.sleeps)
+    end)
+end)

@@ -13,6 +13,7 @@ local M = {
 
 local k4tls_ok, k4tls = pcall(require, "weread.lib.k4tls")
 local http_ok, http = pcall(require, "socket.http")
+local Pacing = require("weread.lib.pacing")
 
 function M.resolve()
     local chosen = M.backend
@@ -38,6 +39,18 @@ function M.resolve()
 end
 
 function M.request(req_opts)
+    -- Request pacing: short same-scope gaps are slept through inline;
+    -- cooldown-scale waits defer the request with a weread_pacing_wait
+    -- token (string-error convention) so caller retries reschedule it.
+    local wait, scope = Pacing.reserve_for_url(req_opts and req_opts.url)
+    if wait and wait > 0 then
+        if Pacing.sleep and wait <= Pacing.INLINE_SLEEP_MAX_SECONDS then
+            Pacing.sleep(wait)
+        else
+            return nil, "weread_pacing_wait:" .. string.format("%.3f", wait)
+                .. ":" .. tostring(scope)
+        end
+    end
     local backend = M.resolve()
     if backend then
         return backend.request(req_opts)

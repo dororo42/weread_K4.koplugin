@@ -2,6 +2,7 @@ local ltn12 = require("ltn12")
 local logger = require("weread.lib.logger")
 local socketutil = require("socketutil")
 local transport = require("weread.lib.transport")
+local Pacing = require("weread.lib.pacing")
 local Cookie = require("weread.lib.cookie")
 local WeRead = require("weread.lib.protocol")
 
@@ -513,6 +514,15 @@ function Client:request(opts)
     end
 
     local code = tonumber(raw_code)
+    -- Request pacing feedback: server pushback (429/499, or a 4xx body that
+    -- says so) advances the cooldown ladder for the request's scope; any
+    -- <400 response resets it. Transport-level spacing/cooldown lives in
+    -- weread/lib/pacing.lua behind transport.request.
+    if code and Pacing.is_rate_limited(code, type(response) == "string" and response or nil) then
+        Pacing.penalize_url(opts.url)
+    elseif code and code < 400 then
+        Pacing.note_success_url(opts.url)
+    end
     if code and code >= 400 then
         log_response("HTTP response failed:", {
             method = req_opts.method,
