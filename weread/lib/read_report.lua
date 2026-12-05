@@ -5,10 +5,11 @@ local StatsLedger = require("weread.lib.stats_ledger")
 
 local logger = require("weread.lib.logger").scoped("ReadReport")
 
-local DEFAULT_INTERVAL_SECONDS = 30
--- K4 tuning: 30s default interval (was 45) tightens the tick window for more
--- uniform pacing now that subprocess fork is disabled (inline uploads).
-local MIN_INTERVAL_SECONDS = 10
+local DEFAULT_INTERVAL_SECONDS = 60
+-- 60s default cadence with 0-1s of additive jitter in _schedule_next: fewer,
+-- less uniform heartbeats than the 30s web-reader pace, while keeping every
+-- window small enough for the server to honour the per-report `rt` value.
+local MIN_INTERVAL_SECONDS = 60
 -- P0-2 (2026-08-26 翻页卡滞修复): page-turn deconfliction. A report tick
 -- that lands while the user is turning pages blocks the UI loop (inline
 -- LuaSocket + disk writes), which reads as page-turn stutter. When the last
@@ -92,12 +93,14 @@ local SUSPEND_EXCLUDE_THRESHOLD_SECONDS = 30
 -- unverified progress state from silently disabling offline time reporting.
 local WAITING_LIMIT = 12
 -- WeRead's /web/book/read endpoint accepts the per-report reading duration
--- (the `rt` field) in small increments only — the web reader heartbeats every
--- 30s, and oversized `rt` values are silently dropped server-side. Accumulated
--- offline time must therefore be sent as many small reports instead of one big
--- one. MAX_SINGLE_REPORT_SECONDS mirrors the web heartbeat; BACKLOG_TICK_SECONDS
--- is the throttled pace used while catching up on accumulated offline time.
-local MAX_SINGLE_REPORT_SECONDS = 30
+-- (the `rt` field) in bounded increments — oversized `rt` values are
+-- silently dropped server-side. MAX_SINGLE_REPORT_SECONDS caps each report
+-- at 60s so the tick cadence (60s) never outpaces the per-report cap: a
+-- window longer than the cap would leave a permanent backlog that the
+-- BACKLOG_TICK drain could never shrink. Values are sent floored, and the
+-- watermark advances by the accepted amount, so cumulative reporting never
+-- exceeds the time actually spent reading.
+local MAX_SINGLE_REPORT_SECONDS = 60
 -- Backlog drain pace. Lower = faster catch-up but more radio wake-ups (battery);
 -- raised from 4s to 10s to reduce battery drain on the K4 after reconnect, at
 -- the cost of slower (but lossless — the watermark keeps the unreported time)
@@ -312,6 +315,13 @@ function ReadReport:new(options)
         -- state, surfaced via status()/Report status and a one-shot host
         -- callback instead of silent retries.
         session_expired = false,
+        -- Heartbeat discipline: while the live position matches the last
+        -- accepted report, ticks send a position-less heartbeat (time_only).
+        -- If the server refuses such a payload, the latch falls back to the
+        -- web-reader-identical full payload for the rest of the session.
+        time_only_rejected = false,
+        -- Position carried by the last accepted report (see time_only).
+        last_accepted_position = nil,
         waiting_count = 0,
         started_at = nil,
         -- Watermark of reading time already accepted by the server. Reading
@@ -366,10 +376,13 @@ end
 function ReadReport:_next_report_seconds()
     local base = self.watermark or self.started_at or self.now()
     local backlog = math.max(0, self.now() - base)
+    -- Floor: `rt` is an integer-seconds field. Flooring the window (instead
+    -- of rounding) keeps cumulative reporting at or below the time actually
+    -- spent reading even when injected clocks carry fractions.
     if backlog > 0 then
-        return math.min(MAX_SINGLE_REPORT_SECONDS, backlog)
+        return math.floor(math.min(MAX_SINGLE_REPORT_SECONDS, backlog))
     end
-    return math.min(MAX_SINGLE_REPORT_SECONDS, self:_interval())
+    return math.floor(math.min(MAX_SINGLE_REPORT_SECONDS, self:_interval()))
 end
 
 -- Exponential backoff for repeated report failures (2026-08-24 review R-C).
@@ -870,10 +883,12 @@ end
 function ReadReport:_schedule_next(generation, task, delay)
     if self.generation == generation and self.task == task then
         delay = delay or self:_interval()
-        -- 风控（2026-10-07 分析）：±10% 抖动打散恒定间隔——真实 web 心跳
-        -- 有自然抖动，精确 ±0s 的节拍是最易识别的自动化特征。覆盖 tick/
-        -- 退避/补报全部路径（delay 均经此函数下发）。
-        delay = delay * (0.9 + (math.random() * 0.2))
+        -- 0-1s of additive millisecond jitter spreads every scheduled tick
+        -- (interval, backoff, backlog drain, page-defer) so consecutive
+        -- ticks never land on an exact fixed period; real reader sessions
+        -- have natural wobble. Fractional seconds are honoured end to end
+        -- (UIManager:scheduleIn works in the µs time domain).
+        delay = delay + math.random(0, 999) / 1000
         self.next_tick_expected = self.now() + delay
         self.scheduler:scheduleIn(delay, task)
     end
@@ -1253,6 +1268,9 @@ function ReadReport:_apply_outcome(outcome)
                 end
             end)
         end
+        if outcome.position_used ~= nil then
+            self.last_accepted_position = outcome.position_used
+        end
         self:_record_success({ synckey = outcome.has_synckey and true or nil })
         return true
     end
@@ -1370,6 +1388,14 @@ function ReadReport:_run_pipeline(book_id, opts)
         outcome.accepted = true
         outcome.has_synckey = type(accepted_body) == "table"
             and accepted_body.synckey ~= nil or false
+        -- Remember the position the server just accepted: heartbeats stay
+        -- position-less only while the live position matches this snapshot.
+        outcome.position_used = {
+            chapter_uid = book.chapter_uid,
+            chapter_idx = book.chapter_idx,
+            chapter_offset = book.chapter_offset,
+            progress = book.progress,
+        }
         return outcome
     end
     if not ok then
@@ -1380,6 +1406,19 @@ function ReadReport:_run_pipeline(book_id, opts)
     end
 
     local failure = response_summary(self.client, result, http_code)
+
+    -- A position-less heartbeat the server refuses is latched off for the
+    -- rest of the session (the next ticks send the web-reader-identical
+    -- full payload). Skip renewal/retry for this tick — the window is not
+    -- replayed in-tick. Auth-shaped rejections do NOT disable heartbeats:
+    -- they say the session is broken, nothing about the payload shape.
+    if self._last_send_time_only and not is_auth_error_body(result) then
+        self.time_only_rejected = true
+        outcome.error = failure
+        outcome.error_kind = "server"
+        outcome.error_prefix = "read report time_only heartbeat rejected:"
+        return outcome
+    end
 
     -- P0-3 (2026-08-26 翻页卡滞修复): slimming the in-tick retry chain.
     -- Previously a rejected send triggered refresh+retry and (with renewal
@@ -1693,7 +1732,7 @@ local function apply_position(book, position)
     return book
 end
 
-function ReadReport:build_payload(book_id, elapsed_seconds, book, position)
+function ReadReport:build_payload(book_id, elapsed_seconds, book, position, time_only)
     book = book or self:ensure_context(book_id, false)
     apply_position(book, position)
     return WeRead.make_read_payload{
@@ -1708,7 +1747,24 @@ function ReadReport:build_payload(book_id, elapsed_seconds, book, position)
         psvts = book.psvts,
         pclts = book.pclts,
         token = book.token,
+        -- time_only heartbeat: omits c/ci/co/sm/pr (see _send).
+        time_only = time_only == true,
     }
+end
+
+-- True when the live position is indistinguishable from the last accepted
+-- report: same chapter, offset within a page-rounding step, progress within
+-- display noise (font resizes move the percent without a page event).
+function ReadReport:_position_unchanged(book)
+    local last = self.last_accepted_position
+    if type(last) ~= "table" then
+        return false
+    end
+    return tostring(last.chapter_uid or "") == tostring(book.chapter_uid or "")
+        and math.abs((tonumber(last.chapter_offset) or 0)
+            - (tonumber(book.chapter_offset) or 0)) <= 1
+        and math.abs((tonumber(last.progress) or 0)
+            - (tonumber(book.progress) or 0)) <= 0.05
 end
 
 function ReadReport:_send(book_id, book, position, elapsed_seconds)
@@ -1740,11 +1796,18 @@ function ReadReport:_send(book_id, book, position, elapsed_seconds)
         book.read_session_entered_at = self.now()
         book.read_session_id = self.session_id
     end
+    -- Heartbeat discipline: when the live position matches the last accepted
+    -- report, the tick sends a position-less heartbeat (time_only) instead of
+    -- re-reporting an unchanged position; a changed position reports in full.
+    local time_only = not self.time_only_rejected
+        and self:_position_unchanged(book) == true
+    self._last_send_time_only = time_only
     local payload = self:build_payload(
         book_id,
         elapsed_seconds == nil and self:_interval() or elapsed_seconds,
         book,
-        position
+        position,
+        time_only
     )
     -- P0-3a: pass the degraded timeout (nil on healthy links = client 8s).
     return self.client:report_read(payload,

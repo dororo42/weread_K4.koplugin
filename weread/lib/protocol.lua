@@ -226,22 +226,32 @@ local function read_position_payload(opts)
     end
     local progress = math.floor(tonumber(opts.progress) or 0)
     progress = math.max(0, math.min(100, progress))
-    return {
+    local payload = {
         appId = opts.app_id or WeRead.web_app_id(opts.user_agent),
         b = WeRead.e(opts.book_id),
-        c = WeRead.e(opts.chapter_uid or 0),
-        ci = math.floor(tonumber(opts.chapter_idx) or 0),
-        co = math.max(0, math.floor(tonumber(opts.chapter_offset) or 0)),
-        sm = WeRead.utf8_substr(opts.summary, 20),
-        pr = progress,
         ct = now,
         ps = opts.psvts or opts.ps or "",
         pc = pc,
     }
+    -- time_only heartbeat: reading-time-only write without the position
+    -- tuple (c/ci/co/sm/pr). Used when the reported position is unchanged
+    -- since the last accepted report; position changes always go out as
+    -- full payloads. The signature covers whatever fields remain.
+    if not opts.time_only then
+        payload.c = WeRead.e(opts.chapter_uid or 0)
+        payload.ci = math.floor(tonumber(opts.chapter_idx) or 0)
+        payload.co = math.max(0, math.floor(tonumber(opts.chapter_offset) or 0))
+        payload.sm = WeRead.utf8_substr(opts.summary, 20)
+        payload.pr = progress
+    end
+    return payload
 end
 
 function WeRead.make_enter_read_payload(opts)
     opts = opts or {}
+    -- Enter-read anchors the reading session: it must carry the position
+    -- tuple even when a caller passes time_only through from a heartbeat.
+    opts.time_only = nil
     local params = read_position_payload(opts)
     params.s = WeRead.sign(WeRead.sorted_query(params))
     return params

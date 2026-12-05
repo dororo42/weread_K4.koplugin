@@ -152,6 +152,7 @@
     "weread/lib/read_report.lua": {
       "specs": [
         "spec/read_report_spec.lua",
+        "spec/read_report_heartbeat_spec.lua",
         "spec/remarkable_borrow_p1_spec.lua",
         "spec/stats_ledger_spec.lua"
       ]

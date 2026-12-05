@@ -81,7 +81,10 @@ local defaults = {
         mode = "auto",
         book_id = "",
         book_title = "",
-        interval_seconds = 30,
+        -- 60s reporting cadence (read_report.lua clamps stored values below
+        -- this up to MIN_INTERVAL_SECONDS, so legacy 30s values are raised
+        -- automatically; no migration code needed).
+        interval_seconds = 60,
         report_on_open = true,
     },
     shelf = {

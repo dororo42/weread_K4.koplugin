@@ -219,3 +219,58 @@ describe("Protocol utf8_substr and URL builders", function()
         assert.is_nil(P().normalize_cover_url(nil))
     end)
 end)
+
+describe("Protocol make_read_payload time_only", function()
+    teardown(uninstall_stubs)
+
+    local function payload_with(time_only)
+        return P().make_read_payload{
+            book_id = "123456789", chapter_uid = "ch1", chapter_idx = 3,
+            chapter_offset = 4210, progress = 55, summary = "Chapter",
+            elapsed_seconds = 60, now = 1700000000,
+            ts = 1700000000000, rn = 7,
+            psvts = "ps", pclts = "1700000000",
+            time_only = time_only == true,
+        }
+    end
+
+    it("omits the position tuple and keeps the signing core", function()
+        local payload = payload_with(true)
+        for _, absent in ipairs({ "c", "ci", "co", "sm", "pr" }) do
+            assert.is_nil(payload[absent])
+        end
+        for _, present in ipairs({
+            "appId", "b", "ct", "ps", "pc", "rt", "ts", "rn", "sg", "s",
+        }) do
+            assert.is_not_nil(payload[present])
+        end
+        assert.equals(60, payload.rt)
+    end)
+
+    it("keeps a signature that covers the reduced field set", function()
+        local payload = payload_with(true)
+        assert.equals(P().sign(P().sorted_query(payload)), payload.s)
+    end)
+
+    it("keeps the full position tuple by default", function()
+        local payload = payload_with(false)
+        assert.is_not_nil(payload.c)
+        assert.equals(3, payload.ci)
+        assert.equals(4210, payload.co)
+        assert.equals("Chapter", payload.sm)
+        assert.equals(55, payload.pr)
+        assert.equals(P().sign(P().sorted_query(payload)), payload.s)
+    end)
+
+    it("always carries the position tuple in enter-read payloads", function()
+        local payload = P().make_enter_read_payload{
+            book_id = "123456789", chapter_uid = "ch1", chapter_idx = 3,
+            chapter_offset = 4210, progress = 55, summary = "Chapter",
+            now = 1700000000, psvts = "ps", pclts = "1700000000",
+            time_only = true,
+        }
+        assert.is_not_nil(payload.c)
+        assert.equals(4210, payload.co)
+        assert.is_nil(payload.rt)
+    end)
+end)

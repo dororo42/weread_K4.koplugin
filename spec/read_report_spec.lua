@@ -40,7 +40,7 @@ local function new_report(config_overrides)
         enabled = true,
         mode = "manual",
         book_id = "B1",
-        interval_seconds = 30,
+        interval_seconds = 60,
     }
     if config_overrides then
         for key, value in pairs(config_overrides) do config[key] = value end
@@ -74,8 +74,8 @@ end
 describe("ReadReport backoff pacing (R-C / S-12)", function()
     it("uses the normal interval when healthy", function()
         local report = new_report()
-        assert.equals(30, report:_interval())
-        assert.equals(30, report:_next_tick_delay())
+        assert.equals(60, report:_interval())
+        assert.equals(60, report:_next_tick_delay())
     end)
 
     it("ramps 30s then 60s on the first failures (backoff cap 60s)", function()
@@ -106,11 +106,11 @@ describe("ReadReport backoff pacing (R-C / S-12)", function()
 end)
 
 describe("ReadReport._next_report_seconds", function()
-    it("caps a single report at the 30s heartbeat (risk-control red line)", function()
+    it("caps a single report at the 60s window", function()
         local report, harness = new_report()
         report:start("test")
         report.watermark = harness.get_now() - 3600
-        assert.equals(30, report:_next_report_seconds())
+        assert.equals(60, report:_next_report_seconds())
         report:stop("test")
     end)
 
@@ -119,7 +119,7 @@ describe("ReadReport._next_report_seconds", function()
         report:start("test")
         report.watermark = harness.get_now() + 500 -- clock in the "future"
         local seconds = report:_next_report_seconds()
-        assert.is_true(seconds >= 0 and seconds <= 30)
+        assert.is_true(seconds >= 0 and seconds <= 60)
         report:stop("test")
     end)
 end)
