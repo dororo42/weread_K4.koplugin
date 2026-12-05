@@ -1295,8 +1295,7 @@ function Content.download_remote_images(client, settings, book, xhtml, used_name
         end
         local asset_entry = { href = href, media_type = mt }
         if spool_assets_dir then
-            local fname = tostring(#assets + 1) .. "." .. ext
-            local fpath = spool_assets_dir .. "/" .. fname
+            local fpath = spool_assets_dir .. "/" .. tostring(#assets + 1) .. "." .. ext
             Content.write_file(fpath, data)
             asset_entry.file = fpath
             total_bytes = total_bytes + #data

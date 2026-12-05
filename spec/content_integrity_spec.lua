@@ -75,11 +75,7 @@ end)
 preload_stub("weread.lib.foreground_barrier", function() return {} end)
 preload_stub("weread.ui.download_dialog", function() return {} end)
 
--- Other spec files (e.g. downloader_resume_spec) stub "bit" as an empty
--- table in the shared busted Lua state. Force-load the real bit library
--- before content.lua requires it, clearing any earlier stub.
-local bit = require("bit")
-Content = require("weread.lib.content")
+local Content = require("weread.lib.content")
 
 describe("base64_decode (D-03 rewrite)", function()
     -- (acc >> 16) replaced with math.floor(acc/65536) for Lua 5.1
