@@ -24,6 +24,8 @@ local __SPEC_STUB_NAMES = {
     "ffi/util", "ltn12", "socketutil", "socket", "socket.http",
     "weread.lib.logger", "datastorage", "device",
     "ui/widget/inputdialog", "ui/widget/qrmessage", "ui/uimanager",
+    "ffi/blitbuffer", "ui/font", "ui/geometry", "ui/widget/textwidget",
+    "ui/widget/container/bottomcontainer", "ui/widget/container/framecontainer",
 }
 local __PREEXISTING = {}
 for _, name in ipairs(__SPEC_STUB_NAMES) do
@@ -74,6 +76,12 @@ local __DS_STUB = package.loaded["datastorage"]
 preload_stub("device", function() return {} end)
 preload_stub("ui/widget/inputdialog", function() return {} end)
 preload_stub("ui/widget/qrmessage", function() return {} end)
+for _, name in ipairs({
+    "ffi/blitbuffer", "ui/font", "ui/geometry", "ui/widget/textwidget",
+    "ui/widget/container/bottomcontainer", "ui/widget/container/framecontainer",
+}) do
+    preload_stub(name, function() return {} end)
+end
 preload_stub("ui/uimanager", function()
     return { close = function() end, show = function() end, scheduleIn = function() end }
 end)

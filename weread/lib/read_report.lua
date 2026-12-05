@@ -37,7 +37,7 @@ local FAILURE_DEGRADE_DEEP_THRESHOLD = 5
 local FAILURE_DEGRADE_DEEP_TIMEOUT = 2
 -- S-12 (2026-09-05): a sustained failure streak means the link is dead or
 -- stalling; stretch the tick cadence to 120s so retries stop colliding with
--- page turns. Reading time is never lost — the watermark covers the gap.
+-- page turns; each attempted window remains capped at 60 seconds.
 local WEAK_NETWORK_FAILURE_THRESHOLD = 4
 local WEAK_NETWORK_TICK_SECONDS = 120
 -- P2-F (2026-09-18, crash-report E1): stop automatic retries after this
@@ -70,35 +70,14 @@ end
 
 local CONTEXT_TTL_SECONDS = 15 * 60
 local RENEWAL_COOLDOWN_SECONDS = 10 * 60
--- Sleep windows longer than this are excluded from reading time. 30s is a
--- deliberate compromise: normal scheduler jitter on the K4 (GC/e-ink refresh/
--- wifi reconnect can delay ticks 10-30s) must NOT be misread as sleep, which
--- would drop real reading time (unrecoverable under-report). 30s leaves that
--- jitter headroom, while any real sleep (cover-close / auto-suspend) is far
--- above 30s, so short cover-closes are still excluded.
+-- Diagnostic threshold only; suspend/resume events restart the reporting window.
 local SUSPEND_EXCLUDE_THRESHOLD_SECONDS = 30
--- After this many consecutive ticks spent waiting for progress verification,
--- stop blocking the report and send with a nil position instead. Prevents an
--- unverified progress state from silently disabling offline time reporting.
+-- Progress verification must not disable real-time reporting indefinitely.
 local WAITING_LIMIT = 12
--- WeRead's /web/book/read endpoint accepts the per-report reading duration
--- (the `rt` field) in bounded increments — oversized `rt` values are
--- silently dropped server-side. MAX_SINGLE_REPORT_SECONDS caps each report
--- at 60s so the tick cadence (60s) never outpaces the per-report cap.
--- Values are sent floored, and the in-session baseline advances by the
--- accepted amount, so cumulative reporting never exceeds the time actually
--- spent reading.
+-- The server accepts bounded durations; overflow is discarded, not queued.
 local MAX_SINGLE_REPORT_SECONDS = 60
 
--- F-01/F-21 (2026-10-05 audit): inline ticks run on the UI loop and every
--- request now carries a total deadline (client.lua), but a tick is a
--- PIPELINE of up to 4-5 sequential requests (context rebuild + enter +
--- report, optionally renewal + retry). Give the whole tick a wall-clock
--- budget: when it runs out mid-pipeline, the remaining steps defer to the
--- next tick (TICK_BUDGET_RECHECK_SECONDS later) instead of stacking another
--- bounded-but-long request onto a frozen UI. The watermark keeps every
--- unsent second — deferral loses nothing. Not a failure: budget outcomes
--- skip the failure-streak counters entirely.
+-- Defer unfinished context work to limit UI blocking; only pre-send deferral is a budget outcome.
 local TICK_BUDGET_SECONDS = 2
 local TICK_BUDGET_RECHECK_SECONDS = 5
 -- Sentinel raised out of _build_context when the budget trips mid-rebuild;
@@ -280,11 +259,7 @@ function ReadReport:new(options)
         count = 0,
         failure_count = 0,
         consecutive_failures = 0,
-        -- P2-F (2026-09-18, crash-report E1): circuit breaker. After
-        -- FAILURE_STREAK_LIMIT consecutive auth/transport failures the tick
-        -- stops sending (the watermark keeps every unsent second) until
-        -- reset_failure_streak() re-arms it — network recovery
-        -- (onNetworkConnected), a fresh QR login, or a manual re-start.
+        -- Recovery starts a fresh window; paused time is never queued.
         failure_streak_paused = false,
         -- P1-C (2026-09-18, crash-report E1/E2): latched "needs login"
         -- state, surfaced via status()/Report status and a one-shot host
@@ -306,12 +281,7 @@ function ReadReport:new(options)
         blocked_code = nil,
         waiting_count = 0,
         started_at = nil,
-        -- In-session baseline of reading time already accepted by the server.
-        -- Advances only on accepted reports (by the reported amount); a
-        -- failed or unconfirmed window is discarded outright (never
-        -- persisted, replayed, or re-sent). The baseline is deliberately
-        -- NOT persisted: a new session starts reporting from "now" and
-        -- keeps only the steady 60s+jitter cadence.
+        -- Session-only baseline; completed attempts discard the entire elapsed window.
         watermark = nil,
         -- P0-3: set when a report was server-rejected with renewal on
         -- cooldown; forces the next ensure_context() to rebuild (deferred
@@ -331,21 +301,11 @@ function ReadReport:_interval()
     return math.max(MIN_INTERVAL_SECONDS, interval)
 end
 
--- Seconds to put in the next report's `rt` field. The server only honours
--- small increments, so the window is capped at MAX_SINGLE_REPORT_SECONDS.
--- The amount reported is the time since the in-session baseline (last
--- accepted report); when the tick fires early (page-turn deferral, budget
--- recheck) the window shrinks accordingly, so no window ever double-counts.
+-- Floor fractional seconds so short rechecks never fabricate reading time.
 function ReadReport:_next_report_seconds()
     local base = self.watermark or self.started_at or self.now()
     local elapsed = math.max(0, self.now() - base)
-    -- Floor: `rt` is an integer-seconds field. Flooring the window (instead
-    -- of rounding) keeps cumulative reporting at or below the time actually
-    -- spent reading even when injected clocks carry fractions.
-    if elapsed > 0 then
-        return math.floor(math.min(MAX_SINGLE_REPORT_SECONDS, elapsed))
-    end
-    return math.floor(math.min(MAX_SINGLE_REPORT_SECONDS, self:_interval()))
+    return math.floor(math.min(MAX_SINGLE_REPORT_SECONDS, elapsed))
 end
 
 -- Exponential backoff for repeated report failures (2026-08-24 review R-C).
@@ -501,6 +461,9 @@ function ReadReport:reset_failure_streak(reason)
             "last_error_kind=", tostring(self.last_error_kind),
             "session_expired=", tostring(self.session_expired == true))
         return
+    end
+    if self.watermark and (self.failure_streak_paused or self.session_expired or self.state == "offline") then
+        self.watermark = math.max(self.watermark, self.now())
     end
     -- A re-login is the documented (qr_login P1-C/P2-F) way to clear the
     -- latched expired-session state; the old implementation never actually
@@ -733,8 +696,7 @@ function ReadReport:on_close_document()
 end
 
 -- ------------------------------------------------------------------
--- Scheduled tick: cheap parent-side checks, then hand the network
--- pipeline to a subprocess (or run it inline as a fallback).
+-- Scheduled tick: local checks followed by the inline network pipeline.
 -- ------------------------------------------------------------------
 
 function ReadReport:_schedule_next(generation, task, delay)
@@ -752,19 +714,10 @@ function ReadReport:_schedule_next(generation, task, delay)
 end
 
 function ReadReport:_tick(generation, task)
-    -- Detect undetected suspend: if the tick fired much later than expected,
-    -- the device was likely sleeping without onSuspend firing. Reset
-    -- last_time so the accumulated sleep duration is not reported as reading.
+    -- Scheduler delays alone cannot distinguish reading from sleep; reports remain capped.
     if self.next_tick_expected then
         local delay = self.now() - self.next_tick_expected
         if delay > SUSPEND_EXCLUDE_THRESHOLD_SECONDS then
-            -- F-04 (2026-10-05 audit): not confiscating this gap. The old
-            -- code advanced the watermark across the whole delay, treating
-            -- blocked ticks (F-01) and Wi-Fi reconnects as sleep (log
-            -- evidence: delay= 365 / 631 confiscated on 09/16). Sleep
-            -- handling now trusts the on_suspend/on_resume pair only
-            -- (on_resume advances the watermark by the observed sleep
-            -- duration, H-4).
             log("info", "read report tick delayed beyond threshold:",
                 "delay=", delay,
                 "threshold=", SUSPEND_EXCLUDE_THRESHOLD_SECONDS,
@@ -778,6 +731,9 @@ function ReadReport:_tick(generation, task)
     local ok, err = pcall(function()
         local proceed, book_id, position = self:_precheck()
         if not proceed then
+            if self.watermark then
+                self.watermark = math.max(self.watermark, self.now())
+            end
             self:_schedule_next(generation, task)
             return
         end
@@ -799,18 +755,20 @@ function ReadReport:_tick(generation, task)
             self:_schedule_next(generation, task)
             return
         end
-        -- P2-F: circuit breaker — stop sending while a failure streak is
-        -- paused. The tick itself stays alive at a slow cadence so a reset
-        -- (network recovery / re-login) is noticed without touching the
-        -- server; the watermark keeps every unsent second.
+        -- Keep rechecking recovery without retaining paused reading time.
         if self.failure_streak_paused then
             log("info", "read report paused by failure streak, skipping send:",
                 "consecutive_failures=", tostring(self.consecutive_failures or 0))
+            self.watermark = self.now()
             self:_schedule_next(generation, task, FAILURE_STREAK_RECHECK_SECONDS)
             return
         end
         local allow_renewal = self:_renewal_allowed()
         local elapsed_seconds = self:_next_report_seconds()
+        if elapsed_seconds == 0 then
+            self:_schedule_next(generation, task)
+            return
+        end
         -- F-02 (2026-10-05 audit): the pipeline runs inline unconditionally —
         -- the K4 fork disabled subprocess support (S-13) and ~130 lines of
         -- unreachable job code are now gone with it. The inline freeze is
@@ -859,9 +817,7 @@ function ReadReport:_tick(generation, task)
             end
         end
         if outcome and outcome.error_kind == "budget" then
-            -- Not a failure: nothing was sent, the watermark keeps the
-            -- unsent seconds. Re-check shortly so a long context rebuild
-            -- splits across ticks instead of stacking onto a frozen UI.
+            -- No duration was sent; retry context work shortly, retaining only the capped window.
             self:_schedule_next(generation, task, TICK_BUDGET_RECHECK_SECONDS)
             return
         end
@@ -869,6 +825,7 @@ function ReadReport:_tick(generation, task)
         self:_schedule_next(generation, task, self:_next_tick_delay())
     end)
     if not ok then
+        self.watermark = self.now()
         self:_set_error(err, "task", "read report task failed:")
         self:_schedule_next(generation, task)
     end
@@ -968,6 +925,10 @@ function ReadReport:_precheck()
         self:_log_skip("offline")
         return false
     end
+    if self.state == "offline" then
+        self.watermark = math.max(self.watermark or self.now(), self.now())
+        self.state = "waiting"
+    end
     local position
     if type(self.position_provider) == "function" then
         local provided, reason, applies = self.position_provider(book_id)
@@ -978,8 +939,7 @@ function ReadReport:_precheck()
                 self:_log_skip(reason or "progress_unverified")
                 return false
             end
-            -- Give up waiting for progress verification: report with a nil
-            -- position rather than silently dropping offline reading time.
+            -- Fall back to the context position instead of blocking real-time reports.
             self.waiting_count = 0
             log("warn", "progress verification unavailable for too long; "
                 .. "reporting without a verified position")
@@ -1026,6 +986,7 @@ end
 
 function ReadReport:_apply_outcome(outcome)
     if type(outcome) ~= "table" then
+        self.watermark = self.now()
         self:_set_error("report job returned no result", "job", "read report job failed:")
         return false
     end
@@ -1039,10 +1000,9 @@ function ReadReport:_apply_outcome(outcome)
         self.last_renewal_status = outcome.renewal_status
     end
     if outcome.accepted then
-        -- Advance the in-session baseline by the amount the server just
-        -- accepted, so later ticks never re-report the same seconds.
-        if self.watermark and outcome.reported_seconds then
-            self.watermark = self.watermark + outcome.reported_seconds
+        -- Drop overflow beyond the capped window instead of carrying an in-memory backlog.
+        if self.watermark and (outcome.reported_seconds or 0) > 0 then
+            self.watermark = self.now()
         end
         if outcome.position_used ~= nil then
             self.last_accepted_position = outcome.position_used
@@ -1051,10 +1011,7 @@ function ReadReport:_apply_outcome(outcome)
         return true
     end
     if outcome.error_kind == "budget" then
-        -- Local pacing refused the send before anything reached the
-        -- network: not link evidence, so neither the baseline nor the
-        -- failure streak moves (the tick loop re-checks shortly and the
-        -- unsent seconds stay pending).
+        -- Pre-send context deferral is not a failed report; the next window is still capped.
         return false
     end
     -- No offline persistence: a window whose outcome failed or stayed
@@ -1128,13 +1085,11 @@ end
 -- could be overwritten by _persist_context (upload path) before the next
 -- tick rebuilds, silently cancelling the deferral.
 function ReadReport:_mark_context_stale(book_id)
+    self._context_stale = true
     self._context_stale_book = book_id
 end
 
--- P0-1B (2026-08-26 翻页卡滞修复): coalesced settings flush for report
--- context writes. Same pattern as the watermark flush: mark dirty, schedule
--- a single flush 30s later, force on stop(). Removes one full weread.lua
--- write per tick.
+-- Coalesce context writes to avoid a full settings flush on every tick.
 function ReadReport:_schedule_context_flush()
     self._context_flush_pending = true
     if self._context_flush_scheduled then return end
@@ -1152,12 +1107,10 @@ function ReadReport:_schedule_context_flush()
 end
 
 -- ------------------------------------------------------------------
--- Report pipeline (runs in the subprocess, or inline as fallback)
+-- Inline report pipeline
 -- ------------------------------------------------------------------
 
--- Full report attempt: context, send, refresh-retry, renewal, final retry.
--- Pure with respect to the parent state machine: everything the caller needs
--- is described by the returned outcome table.
+-- Renewal prepares a later window; a rejected duration is never sent again.
 function ReadReport:_run_pipeline(book_id, opts)
     opts = opts or {}
     -- F-01: tick budget (see constants). nil deadline = check disabled.
@@ -1170,8 +1123,7 @@ function ReadReport:_run_pipeline(book_id, opts)
     end)
     if not context_ok then
         if tostring(book) == BUDGET_SENTINEL then
-            -- Budget tripped mid-rebuild: not a failure, the next tick
-            -- resumes the rebuild (nothing was reported, nothing lost).
+            -- Context work can be retried because no duration was sent.
             outcome.error = BUDGET_SENTINEL
             outcome.error_kind = "budget"
             return outcome
@@ -1188,7 +1140,7 @@ function ReadReport:_run_pipeline(book_id, opts)
     end
     local ok, result, http_code = pcall(function()
         return self:_send(
-            book_id, book, opts.position, opts.elapsed_seconds)
+            book_id, book, opts.position, opts.elapsed_seconds, opts.force_position)
     end)
     outcome.book = self:_context_snapshot(book)
     local accepted, accepted_body = response_accepted(result, http_code)
@@ -1199,6 +1151,7 @@ function ReadReport:_run_pipeline(book_id, opts)
         -- Remember the position the server just accepted: heartbeats stay
         -- position-less only while the live position matches this snapshot.
         outcome.position_used = {
+            book_id = tostring(book_id),
             chapter_uid = book.chapter_uid,
             chapter_idx = book.chapter_idx,
             chapter_offset = book.chapter_offset,
@@ -1206,25 +1159,33 @@ function ReadReport:_run_pipeline(book_id, opts)
         }
         return outcome
     end
+    local failure = ok and response_summary(self.client, result, http_code)
+        or tostring(result)
+    local failure_code = ErrorCodes.extract_code(failure)
+    local failure_http_code
     if not ok then
-        outcome.error = tostring(result)
-        outcome.error_kind = "transport"
-        outcome.error_prefix = "read report request failed:"
-        return outcome
+        failure_http_code = tonumber(failure:match("HTTP (%d+)"))
+        if failure_http_code then
+            failure_code = failure_code or tonumber(failure:match("errcode=(-?%d+)"))
+        end
+        if not failure_http_code or (failure_code == nil
+            and failure_http_code ~= 401 and failure_http_code ~= 403) then
+            outcome.error = failure
+            outcome.error_kind = "transport"
+            outcome.error_prefix = "read report request failed:"
+            return outcome
+        end
     end
-
-    local failure = response_summary(self.client, result, http_code)
 
     -- A per-book fatal code (weread/lib/error_codes.lua) rejects the book
     -- itself: renewal and in-tick retries would repeat the same rejection.
     -- Short-circuit here; _apply_outcome stops this book's loop and latches
     -- the code for the status UI. Checked before the heartbeat latch — the
     -- rejection is about the book, not the payload shape.
-    local fatal_code = ErrorCodes.extract_code(failure)
-    if fatal_code ~= nil and ErrorCodes.is_fatal(fatal_code) then
+    if failure_code ~= nil and ErrorCodes.is_fatal(failure_code) then
         outcome.error = failure
         outcome.error_kind = "fatal_book"
-        outcome.fatal_code = fatal_code
+        outcome.fatal_code = failure_code
         outcome.error_prefix = "read report fatal book code:"
         return outcome
     end
@@ -1235,7 +1196,10 @@ function ReadReport:_run_pipeline(book_id, opts)
     -- renewal/retry for this tick — the window is not replayed in-tick.
     -- Auth-shaped rejections do NOT disable heartbeats: they say the session
     -- is broken, nothing about the payload shape.
-    if self._last_send_time_only and not is_auth_error_body(result) then
+    local auth_error = is_auth_error_body(result)
+        or AUTH_ERROR_CODES[tostring(failure_code)] == true
+        or failure_http_code == 401 or failure_http_code == 403
+    if self._last_send_time_only and not auth_error then
         self.time_only_rejected_books[tostring(book_id)] = true
         outcome.error = failure
         outcome.error_kind = "server"
@@ -1243,40 +1207,20 @@ function ReadReport:_run_pipeline(book_id, opts)
         return outcome
     end
 
-    -- P0-3 (2026-08-26 翻页卡滞修复): slimming the in-tick retry chain.
-    -- Previously a rejected send triggered refresh+retry and (with renewal
-    -- allowed) renew+final in the SAME tick — up to 5 more blocking requests
-    -- on the UI loop (each up to 8s) for one failed report. Now:
-    --  * renewal recently attempted (!allow_renewal): give up on this tick
-    --    and mark the context stale, so the NEXT tick's ensure_context()
-    --    rebuilds it (TTL check) and retries there — refresh work is
-    --    deferred, not dropped;
-    --  * renewal allowed: skip the refresh+retry middle step (a stale psvts
-    --    is rebuilt by the final ensure_context(force) anyway) and go
-    --    straight to renew + final send. At most 2 extra requests, at most
-    --    once per 10 minutes (RENEWAL_COOLDOWN_SECONDS), instead of up to 5
-    --    on every failure.
+    outcome.error = failure
+    outcome.error_kind = auth_error and "auth" or "server"
+    outcome.error_prefix = "read report server rejected:"
     if not opts.allow_renewal then
         self:_mark_context_stale(book_id)
-        outcome.error = failure
-        -- P1-C: -2012/-2013 session rejections are auth-shaped, not generic
-        -- server noise (drives the breaker and the expired-session surfacing).
-        outcome.error_kind = is_auth_error_body(result) and "auth" or "server"
-        outcome.error_prefix = "read report server rejected:"
         return outcome
     end
-    outcome.renew_attempted = true
     if self:_budget_exceeded(deadline) then
-        -- The first send already failed, so the failure accounting below is
-        -- honest — but the renewal + final-retry chain defers to the next
-        -- tick instead of stacking more bounded requests onto the UI.
         outcome.error = failure .. "; tick budget exceeded, deferring renewal"
-        outcome.error_kind = is_auth_error_body(result) and "auth" or "server"
-        outcome.error_prefix = "read report server rejected:"
         return outcome
     end
 
     local renew_ok, renew_result = pcall(function()
+        outcome.renew_attempted = true
         return self.client:renew_cookie()
     end)
     if not renew_ok or not WeRead.is_success_response(renew_result) then
@@ -1315,64 +1259,7 @@ function ReadReport:_run_pipeline(book_id, opts)
         return outcome
     end
     outcome.renewal_status = "replaced"
-
-    -- F-01: renewal succeeded but the budget is spent — defer the final
-    -- refresh+send. Not a failure (nothing failed; the renewed cookies are
-    -- already stored and the next tick sends with them).
-    if self:_budget_exceeded(deadline) then
-        outcome.error = BUDGET_SENTINEL
-        outcome.error_kind = "budget"
-        return outcome
-    end
-    local final_context_ok, final_book = pcall(function()
-        return self:ensure_context(book_id, true, deadline)
-    end)
-    if not final_context_ok then
-        if tostring(final_book) == BUDGET_SENTINEL then
-            outcome.error = BUDGET_SENTINEL
-            outcome.error_kind = "budget"
-            return outcome
-        end
-        outcome.error = failure .. "; final_context=" .. tostring(final_book)
-        outcome.error_kind = "context"
-        outcome.error_prefix = "read report final context refresh failed:"
-        return outcome
-    end
-    if self:_budget_exceeded(deadline) then
-        outcome.error = BUDGET_SENTINEL
-        outcome.error_kind = "budget"
-        return outcome
-    end
-    local final_ok, final_result, final_code = pcall(function()
-        return self:_send(
-            book_id, final_book, opts.position, opts.elapsed_seconds)
-    end)
-    outcome.book = self:_context_snapshot(final_book)
-    local final_accepted, final_body = response_accepted(final_result, final_code)
-    if final_ok and final_accepted then
-        outcome.accepted = true
-        outcome.has_synckey = type(final_body) == "table"
-            and final_body.synckey ~= nil or false
-        return outcome
-    end
-    local final_summary = final_ok
-        and response_summary(self.client, final_result, final_code)
-        or tostring(final_result)
-    outcome.error = failure .. "; final=" .. final_summary
-    -- The final retry is the server's latest answer: a fatal code there
-    -- classifies the whole attempt (the first send's non-fatal code is
-    -- already embedded earlier in the error string and must not mask it).
-    local final_fatal_code = ErrorCodes.extract_code(final_summary)
-    if final_fatal_code ~= nil and ErrorCodes.is_fatal(final_fatal_code) then
-        outcome.error_kind = "fatal_book"
-        outcome.fatal_code = final_fatal_code
-        outcome.error_prefix = "read report fatal book code:"
-        return outcome
-    end
-    -- P1-C: classify the final retry the same way as the first attempt.
-    outcome.error_kind = not final_ok and "transport"
-        or (is_auth_error_body(final_result) and "auth" or "server")
-    outcome.error_prefix = "read report final retry failed:"
+    self:_mark_context_stale(book_id)
     return outcome
 end
 
@@ -1591,17 +1478,19 @@ end
 -- display noise (font resizes move the percent without a page event).
 function ReadReport:_position_unchanged(book)
     local last = self.last_accepted_position
-    if type(last) ~= "table" then
+    if type(last) ~= "table" or last.book_id == nil or book.book_id == nil then
         return false
     end
-    return tostring(last.chapter_uid or "") == tostring(book.chapter_uid or "")
+    return tostring(last.book_id) == tostring(book.book_id)
+        and tostring(last.chapter_uid or "") == tostring(book.chapter_uid or "")
         and math.abs((tonumber(last.chapter_offset) or 0)
             - (tonumber(book.chapter_offset) or 0)) <= 1
         and math.abs((tonumber(last.progress) or 0)
             - (tonumber(book.progress) or 0)) <= 0.05
 end
 
-function ReadReport:_send(book_id, book, position, elapsed_seconds)
+function ReadReport:_send(book_id, book, position, elapsed_seconds, force_position)
+    self._last_send_time_only = false
     apply_position(book, position)
     if book.pclts == nil or book.pclts == "" or tonumber(book.pclts) == 0 then
         book.pclts = WeRead.e(self.now())
@@ -1622,11 +1511,14 @@ function ReadReport:_send(book_id, book, position, elapsed_seconds)
             psvts = book.psvts,
             pclts = book.pclts,
         }
-        self.client:report_read(
+        local enter_result, enter_code = self.client:report_read(
             enter_payload,
             book.reader_url or WeRead.reader_url(book_id),
             self:_request_opts()
         )
+        if not response_accepted(enter_result, enter_code) then
+            return enter_result, enter_code
+        end
         book.read_session_entered_at = self.now()
         book.read_session_id = self.session_id
     end
@@ -1637,7 +1529,8 @@ function ReadReport:_send(book_id, book, position, elapsed_seconds)
     -- of re-reporting an unchanged position; a changed position reports in
     -- full. A book whose heartbeat the server once refused keeps the full
     -- payload for the rest of the session.
-    local time_only = self:_config().time_only_enabled == true
+    local time_only = force_position ~= true
+        and self:_config().time_only_enabled == true
         and not self.time_only_rejected_books[tostring(book_id)]
         and self:_position_unchanged(book) == true
     self._last_send_time_only = time_only
@@ -1664,21 +1557,19 @@ function ReadReport:_request_opts()
     return nil
 end
 
--- Async upload: spawns subprocess, calls on_complete(accepted, outcome) when done.
--- Returns (true, "async") if spawned, (false, outcome) if inline fallback.
--- F-02 (2026-10-05 audit): inline upload, formerly "async upload: spawns
--- subprocess". The runner is gone (S-13), so the "async" and "busy" result
--- shapes died with it; the Y-3 pcall destructure in progress_sync still
--- tolerates both shapes defensively. Synchronous by nature — the caller
--- (progress sync upload) already treats this path as blocking.
+-- Despite its name, this API completes inline and leaves duration accounting untouched.
 function ReadReport:upload_position_async(book_id, position, elapsed_seconds, on_complete)
     local outcome = self:_run_pipeline(tostring(book_id), {
         allow_renewal = self:_renewal_allowed(),
         position = position,
         elapsed_seconds = elapsed_seconds or 0,
+        force_position = true,
     })
     if outcome.renew_attempted then
         self.last_renew_attempt = self.now()
+    end
+    if outcome.accepted and outcome.position_used ~= nil then
+        self.last_accepted_position = outcome.position_used
     end
     if type(outcome.book) == "table" then
         pcall(function() self:_persist_context(tostring(book_id), outcome.book) end)

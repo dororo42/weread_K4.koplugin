@@ -35,6 +35,7 @@ package.preload["luasettings"] = function()
     end
 
     function LuaSettings:flush()
+        self.flush_count = (self.flush_count or 0) + 1
         -- F-16: Settings:flush() redirects the store to "<file>.tmp" for the
         -- framework write, then renames — the stub must actually write the
         -- tmp file so the redirect contract is exercisable in tests.
@@ -228,6 +229,30 @@ describe("Legacy read_report offline state cleanup", function()
         assert.is_nil(config.ledgers)
         assert.is_nil(config.watermark)
         assert.equals(true, config.enabled)
+    end)
+
+    it("flushes legacy removal once without changing progress or explicit options", function()
+        local initial = fresh_settings()
+        local store = initial.store.data
+        store.read_report = {
+            enabled = false, mode = "manual", book_id = "B1", time_only_enabled = true,
+            watermarks = { B1 = { watermark = 1, pending_backlog = 600 } },
+            ledgers = { B1 = { ["20261205"] = 300 } }, watermark = 1,
+        }
+        store.books = { B1 = { pending_upload_position = { percent = 42 } } }
+        store.sync = { pull_on_open = false, upload_on_close = false, ask_on_conflict = true }
+        local Settings = require("weread.lib.settings")
+        local migrated = Settings:new()
+        assert.equals(1, migrated.store.flush_count)
+        assert.same({ enabled = false, mode = "manual", book_id = "B1", time_only_enabled = true },
+            migrated.store:readSetting("read_report"))
+        assert.same({ B1 = { pending_upload_position = { percent = 42 } } },
+            migrated.store:readSetting("books"))
+        assert.same({ pull_on_open = false, upload_on_close = false, ask_on_conflict = true },
+            migrated.store:readSetting("sync"))
+        local reopened = Settings:new()
+        assert.is_nil(reopened.store.flush_count)
+        assert.is_true(reopened:get("read_report").time_only_enabled)
     end)
 
     it("leaves a clean config untouched and keeps the time_only default off", function()

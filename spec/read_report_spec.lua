@@ -36,6 +36,7 @@ local function new_report(config_overrides)
         end,
     }
     local now = 1000000
+    local online = true
     local config = {
         enabled = true,
         mode = "manual",
@@ -60,7 +61,7 @@ local function new_report(config_overrides)
         scheduler = scheduler,
         get_document = function() return {} end,
         detect_book = function() return "B1" end,
-        is_online = function() return true end,
+        is_online = function() return online end,
         now = function() return now end,
     }
     return report, {
@@ -68,6 +69,7 @@ local function new_report(config_overrides)
         config = config,
         set_now = function(value) now = value end,
         get_now = function() return now end,
+        set_online = function(value) online = value end,
     }
 end
 
@@ -466,6 +468,15 @@ describe("ReadReport window discard on failure", function()
         report:stop("test")
     end)
 
+    it("keeps the baseline when a zero-second upload succeeds", function()
+        local report, harness = new_report()
+        report:start("test")
+        harness.set_now(harness.get_now() + 60)
+        report:_apply_outcome({ accepted = true, reported_seconds = 0 })
+        assert.equals(harness.get_now() - 60, report.watermark)
+        report:stop("test")
+    end)
+
     it("no longer exposes backlog/uncertain fields in status()", function()
         local report, harness = new_report()
         report:start("test")
@@ -480,6 +491,111 @@ describe("ReadReport window discard on failure", function()
         assert.is_nil(st.backlog_seconds)
         assert.is_nil(st.uncertain_count)
         assert.is_nil(st.residual_backlog_seconds)
+        report:stop("test")
+    end)
+end)
+
+describe("ReadReport real-time window boundaries", function()
+    local function recording_report()
+        local report, harness = new_report()
+        local sends = {}
+        report._run_pipeline = function(_self, _book_id, options)
+            sends[#sends + 1] = options.elapsed_seconds
+            return { accepted = true, reported_seconds = options.elapsed_seconds }
+        end
+        report:start("test")
+        return report, harness, sends
+    end
+
+    it("reports zero when no time elapsed or the clock moved backwards", function()
+        local report, harness = new_report()
+        report:start("test")
+        assert.equals(0, report:_next_report_seconds())
+        harness.set_now(harness.get_now() - 1)
+        assert.equals(0, report:_next_report_seconds())
+        report:stop("test")
+    end)
+
+    it("does not send an empty or duplicate tick", function()
+        local report, harness, sends = recording_report()
+        report.task()
+        assert.equals(0, #sends)
+        harness.set_now(harness.get_now() + 60)
+        report.task()
+        report.task()
+        assert.same({ 60 }, sends)
+        report:stop("test")
+    end)
+
+    it("drops overflow after a capped report instead of draining it on a short tick", function()
+        local report, harness, sends = recording_report()
+        harness.set_now(harness.get_now() + 3600)
+        report.task()
+        harness.set_now(harness.get_now() + 5)
+        report.task()
+        assert.same({ 60, 5 }, sends)
+        report:stop("test")
+    end)
+
+    it("starts a fresh window on recovery from an offline tick", function()
+        local report, harness, sends = recording_report()
+        harness.set_online(false)
+        harness.set_now(harness.get_now() + 300)
+        report.task()
+        harness.set_online(true)
+        harness.set_now(harness.get_now() + 60)
+        report.task()
+        assert.equals(0, #sends)
+        harness.set_now(harness.get_now() + 5)
+        report.task()
+        assert.same({ 5 }, sends)
+        report:stop("test")
+    end)
+
+    it("discards paused time when the failure breaker is reset", function()
+        local report, harness, sends = recording_report()
+        for _i = 1, 6 do report:_set_error("timeout", "transport", "test:") end
+        harness.set_now(harness.get_now() + 300)
+        report.task()
+        harness.set_now(harness.get_now() + 20)
+        report:reset_failure_streak("network_connected")
+        harness.set_now(harness.get_now() + 5)
+        report.task()
+        assert.same({ 5 }, sends)
+        report:stop("test")
+    end)
+
+    it("discards a window if the pipeline raises after attempting the report", function()
+        local report, harness = new_report()
+        report._run_pipeline = function() error("outcome unavailable") end
+        report:start("test")
+        harness.set_now(harness.get_now() + 60)
+        report.task()
+        harness.set_now(harness.get_now() + 5)
+        assert.equals(5, report:_next_report_seconds())
+        report:stop("test")
+    end)
+
+    it("discards a window if the pipeline returns no outcome", function()
+        local report, harness = new_report()
+        report._run_pipeline = function() return nil end
+        report:start("test")
+        harness.set_now(harness.get_now() + 60)
+        report.task()
+        harness.set_now(harness.get_now() + 5)
+        assert.equals(5, report:_next_report_seconds())
+        report:stop("test")
+    end)
+
+    it("does not reuse time from a stopped or suspended session", function()
+        local report, harness = new_report()
+        report:start("test")
+        harness.set_now(harness.get_now() + 45)
+        report:on_suspend()
+        harness.set_now(harness.get_now() + 3600)
+        report:on_resume()
+        harness.set_now(harness.get_now() + 5)
+        assert.equals(5, report:_next_report_seconds())
         report:stop("test")
     end)
 end)
