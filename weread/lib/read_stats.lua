@@ -14,12 +14,6 @@
 
 local M = {}
 
--- P1 (2026-09-17, three-way ledger reconciliation): optional read-only probe
--- into KOReader's built-in statistics. The module is fully pcall-guarded and
--- returns nil outside KOReader / when the statistics plugin never ran, so
--- requiring it here is load-free in tests and on disabled setups.
-local KoStats = require("weread.lib.ko_stats")
-
 -- Supported statistic modes, in tab order.
 M.MODES = { "weekly", "monthly", "annually", "overall" }
 
@@ -236,39 +230,10 @@ end
 --   period_label
 --   allow_prev / allow_next : whether previous/next period navigation is possible
 --   prev_base_time / next_base_time : navigation targets (nil for "overall")
---   local_ledger (optional, B1): { total, total_text } comparing the device
---   ledger (booked locally, offline-inclusive) against the server period.
-function M.fetch(client, mode, base_time, ledger)
+function M.fetch(client, mode, base_time)
     mode = mode or "monthly"
     local raw = client:get_read_stats(mode, base_time)
     local data = M.normalize(raw, mode)
-    -- B1 (2026-09-16, reMarkable official-client borrow): local ledger probe.
-    -- The device ledger includes offline reading the server may never have
-    -- accepted (yet); a large positive local-vs-server gap is the "reports
-    -- are being swallowed" warning. Pure additive: absent ledger -> absent
-    -- field -> view hides the card.
-    if ledger then
-        local ok_ledger, ledger_summary = pcall(function()
-            local total = ledger:total_all()
-            -- Server-side totals for the same period come straight from the
-            -- normalized payload.
-            return {
-                total = total,
-                server_total = tonumber(raw and raw.totalReadTime) or 0,
-            }
-        end)
-        if ok_ledger and type(ledger_summary) == "table" then
-            -- P1: third row for three-way reconciliation. The probe is one
-            -- read-only SELECT against statistics.sqlite3, executed at most
-            -- once per stats-page open (this call site); nil -> row hidden.
-            local ok_ko, ko = pcall(KoStats.snapshot)
-            if ok_ko and type(ko) == "table"
-                and type(ko.total) == "number" then
-                ledger_summary.ko_total = ko.total
-            end
-            data.local_ledger = ledger_summary
-        end
-    end
 
     if mode == "overall" then
         -- A single unbounded period: no navigation.

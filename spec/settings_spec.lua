@@ -209,6 +209,35 @@ describe("Corrupted-config type guard (P2-A)", function()
     end)
 end)
 
+-- Legacy offline-reporting state (per-book watermark/pending-backlog
+-- snapshots and the local reading-time ledger) is stripped once at load, so
+-- configs saved by older versions upgrade cleanly without errors.
+describe("Legacy read_report offline state cleanup", function()
+    it("strips watermarks/ledgers/watermark from a stored config at load", function()
+        local settings = fresh_settings({
+            read_report = {
+                enabled = true,
+                interval_seconds = 60,
+                watermarks = { B1 = { watermark = 1, pending_backlog = 600 } },
+                ledgers = { B1 = { ["20261205"] = 300 } },
+                watermark = 12345,
+            },
+        })
+        local config = settings:get("read_report")
+        assert.is_nil(config.watermarks)
+        assert.is_nil(config.ledgers)
+        assert.is_nil(config.watermark)
+        assert.equals(true, config.enabled)
+    end)
+
+    it("leaves a clean config untouched and keeps the time_only default off", function()
+        local settings = fresh_settings({})
+        local config = settings:get("read_report")
+        assert.is_nil(config.watermarks)
+        assert.equals(false, config.time_only_enabled)
+    end)
+end)
+
 -- P0 (2026-09-29 audit Y-2): the manual-login template sandbox must hold on
 -- every runtime. The old implementation restricted the environment only via
 -- setfenv, which is nil on Lua 5.2+ — there the template silently ran with

@@ -91,11 +91,6 @@
         "spec/ipv4_dns_spec.lua"
       ]
     },
-    "weread/lib/ko_stats.lua": {
-      "specs": [
-        "spec/ko_stats_spec.lua"
-      ]
-    },
     "weread/lib/last_read.lua": {
       "specs": [
         "spec/last_read_spec.lua"
@@ -159,13 +154,12 @@
       "specs": [
         "spec/read_report_spec.lua",
         "spec/read_report_heartbeat_spec.lua",
-        "spec/remarkable_borrow_p1_spec.lua",
-        "spec/stats_ledger_spec.lua"
+        "spec/remarkable_borrow_p1_spec.lua"
       ]
     },
     "weread/lib/read_stats.lua": {
       "specs": [
-        "spec/ko_stats_spec.lua"
+        "spec/read_stats_spec.lua"
       ]
     },
     "weread/lib/reader_lifecycle.lua": {
@@ -188,11 +182,6 @@
     "weread/lib/shelf_trim.lua": {
       "specs": [
         "spec/shelf_trim_spec.lua"
-      ]
-    },
-    "weread/lib/stats_ledger.lua": {
-      "specs": [
-        "spec/stats_ledger_spec.lua"
       ]
     },
     "weread/lib/strict_wifi.lua": {

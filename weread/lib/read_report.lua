@@ -1,7 +1,6 @@
 local Content = require("weread.lib.content")
 local WeRead = require("weread.lib.protocol")
 local PluginUtil = require("weread.lib.plugin_util")
-local StatsLedger = require("weread.lib.stats_ledger")
 local ErrorCodes = require("weread.lib.error_codes")
 
 local logger = require("weread.lib.logger").scoped("ReadReport")
@@ -46,8 +45,7 @@ local WEAK_NETWORK_TICK_SECONDS = 120
 -- that no amount of blind retrying can fix). 6 failures ≈ 12 minutes at
 -- the S-12 120s cadence — 2026-09-17 saw 42 failures ≈ 84 minutes with
 -- zero user-visible signal. The streak is cleared by reset_failure_streak
--- (network recovery / re-login) or a fresh start(); the watermark keeps
--- every unsent second, so pausing never loses reading time.
+-- (network recovery / re-login) or a fresh start().
 local FAILURE_STREAK_LIMIT = 6
 -- Failure kinds that qualify for the breaker: everything session- or
 -- link-shaped. Pure "server" rejections (context/token churn the next
@@ -63,13 +61,6 @@ local FAILURE_STREAK_PAUSE_KINDS = {
 -- condition (event callback already handled; re-login) is noticed promptly
 -- without sending anything.
 local FAILURE_STREAK_RECHECK_SECONDS = 300
--- A transport failure on the report write leaves the window unconfirmed
--- (the server may have accepted it even though no response arrived). The
--- window is replayed at most once; after this many consecutive unconfirmed
--- sends of the same window, the watermark advances past it WITHOUT booking
--- the seconds locally — the next tick continues with the following slice
--- and nothing is ever double-counted.
-local UNCERTAIN_WINDOW_LIMIT = 2
 -- P2 (2026-08-26): tick cost instrumentation. time.now() (ms) so on-device
 -- logs can quantify UI-loop freezes per tick (failed ticks and slow ticks).
 local ok_time, time = pcall(require, "ui/time")
@@ -86,16 +77,6 @@ local RENEWAL_COOLDOWN_SECONDS = 10 * 60
 -- jitter headroom, while any real sleep (cover-close / auto-suspend) is far
 -- above 30s, so short cover-closes are still excluded.
 local SUSPEND_EXCLUDE_THRESHOLD_SECONDS = 30
--- Cross-session backlog carry-over (pending_backlog_seconds): instead of
--- restoring a raw watermark across sessions (which forced an impossible
--- choice between "drop real offline reading time" and "report sleep/away
--- time as reading time"), stop() snapshots the unsent reading-time backlog
--- accumulated up to last_active_at, and start() re-attaches it before now.
--- Effect: offline reading time is preserved across close/reopen regardless
--- of the gap, while the close→reopen gap itself is never counted as reading
--- time (it sits after last_active_at, outside the snapshot window).
--- last_active_at is still maintained per-book for the snapshot computation
--- and for on_resume's watermark advancement.
 -- After this many consecutive ticks spent waiting for progress verification,
 -- stop blocking the report and send with a nil position instead. Prevents an
 -- unverified progress state from silently disabling offline time reporting.
@@ -103,25 +84,11 @@ local WAITING_LIMIT = 12
 -- WeRead's /web/book/read endpoint accepts the per-report reading duration
 -- (the `rt` field) in bounded increments — oversized `rt` values are
 -- silently dropped server-side. MAX_SINGLE_REPORT_SECONDS caps each report
--- at 60s so the tick cadence (60s) never outpaces the per-report cap: a
--- window longer than the cap would leave a permanent backlog that the
--- BACKLOG_TICK drain could never shrink. Values are sent floored, and the
--- watermark advances by the accepted amount, so cumulative reporting never
--- exceeds the time actually spent reading.
+-- at 60s so the tick cadence (60s) never outpaces the per-report cap.
+-- Values are sent floored, and the in-session baseline advances by the
+-- accepted amount, so cumulative reporting never exceeds the time actually
+-- spent reading.
 local MAX_SINGLE_REPORT_SECONDS = 60
--- Backlog drain pace. Lower = faster catch-up but more radio wake-ups (battery);
--- raised from 4s to 10s to reduce battery drain on the K4 after reconnect, at
--- the cost of slower (but lossless — the watermark keeps the unreported time)
--- catch-up. Reading time is never lost; it is simply reported in more, smaller
--- increments over a longer window.
--- 2026-08-24 conservative review R-B: raised 15s -> 30s to match the real
--- heartbeat exactly. Draining a backlog at 2x the browser's heartbeat rate is
--- an un-browser-like request pattern (risk flag) and wakes the K4 radio twice
--- as often. At 30s the drain cadence is identical to normal reading, costs no
--- extra wake-ups, and reading time is still never lost (watermark keeps it).
-local BACKLOG_TICK_SECONDS = 30
--- K4 tuning: raised from 10s to 15s to further reduce radio wake-ups on the
--- K4's weak WiFi, at the cost of slower (but lossless) catch-up.
 
 -- F-01/F-21 (2026-10-05 audit): inline ticks run on the UI loop and every
 -- request now carries a total deadline (client.lua), but a tick is a
@@ -324,15 +291,14 @@ function ReadReport:new(options)
         -- callback instead of silent retries.
         session_expired = false,
         -- Heartbeat discipline: while the live position matches the last
-        -- accepted report, ticks send a position-less heartbeat (time_only).
-        -- If the server refuses such a payload, the latch falls back to the
-        -- web-reader-identical full payload for the rest of the session.
-        time_only_rejected = false,
+        -- accepted report, ticks send a position-less heartbeat (time_only)
+        -- — but only when the host enables it (read_report.time_only_enabled,
+        -- default false for server-side compatibility). If the server refuses
+        -- such a payload for a book, that book is remembered for the session
+        -- and falls back to the web-reader-identical full payload.
+        time_only_rejected_books = {},
         -- Position carried by the last accepted report (see time_only).
         last_accepted_position = nil,
-        -- Unconfirmed (transport-failed) window tracking — see
-        -- UNCERTAIN_WINDOW_LIMIT and _apply_outcome.
-        _uncertain_window = nil,
         -- Latched per-book fatal rejection (weread/lib/error_codes.lua):
         -- the server persistently rejects this book, so its report loop is
         -- stopped and start() refuses it until a different book is opened.
@@ -340,38 +306,19 @@ function ReadReport:new(options)
         blocked_code = nil,
         waiting_count = 0,
         started_at = nil,
-        -- Watermark of reading time already accepted by the server. Reading
-        -- advances it in MAX_SINGLE_REPORT_SECONDS steps; time between the
-        -- watermark and now is the unsent backlog (offline accumulation).
+        -- In-session baseline of reading time already accepted by the server.
+        -- Advances only on accepted reports (by the reported amount); a
+        -- failed or unconfirmed window is discarded outright (never
+        -- persisted, replayed, or re-sent). The baseline is deliberately
+        -- NOT persisted: a new session starts reporting from "now" and
+        -- keeps only the steady 60s+jitter cadence.
         watermark = nil,
-        -- Per-book watermark bookkeeping (S-2/S-3 fix): watermark and
-        -- last_active_at are persisted per-book (in read_report.watermarks
-        -- keyed by book_id) so switching books doesn't inherit the old book's
-        -- backlog.
-        last_active_at = nil,
-        watermark_book_id = nil,
-        -- Cross-session pending backlog (pending_backlog fix): when stop()
-        -- runs, the unsent reading time accumulated up to last_active_at
-        -- (i.e. max(0, last_active_at - watermark)) is snapshotted into
-        -- pending_backlog_seconds and persisted per-book. On the next
-        -- start() for the same book, the watermark is initialized to
-        -- (now - pending_backlog_seconds), re-attaching the offline
-        -- reading time in front of now so it can be drained by ticks.
-        -- The close→reopen gap (after last_active_at) is never included.
-        -- Cleared once ticks drain the backlog to zero.
-        pending_backlog_seconds = nil,
         -- P0-3: set when a report was server-rejected with renewal on
         -- cooldown; forces the next ensure_context() to rebuild (deferred
         -- refresh instead of an in-tick retry chain).
         _context_stale = false,
         _context_stale_book = nil,
     }
-    -- B1 (2026-09-16, reMarkable official-client borrow): local per-day
-    -- reading-time ledger. Official client books reading time locally on
-    -- every accepted report ("account first, report second"); K4 books the
-    -- accepted seconds (watermark advance) and session seconds (offline).
-    object.ledger = StatsLedger:new(options.settings, options.scheduler,
-        options.now or os.time)
     return setmetatable(object, self)
 end
 
@@ -385,33 +332,33 @@ function ReadReport:_interval()
 end
 
 -- Seconds to put in the next report's `rt` field. The server only honours
--- small increments (the web reader sends ~30s heartbeats), so a long offline
--- stretch must be drained as a series of small reports rather than one big
--- value that the server would silently discard. The amount still unsent is
--- (now - watermark); see start()/_record_success for watermark bookkeeping.
+-- small increments, so the window is capped at MAX_SINGLE_REPORT_SECONDS.
+-- The amount reported is the time since the in-session baseline (last
+-- accepted report); when the tick fires early (page-turn deferral, budget
+-- recheck) the window shrinks accordingly, so no window ever double-counts.
 function ReadReport:_next_report_seconds()
     local base = self.watermark or self.started_at or self.now()
-    local backlog = math.max(0, self.now() - base)
+    local elapsed = math.max(0, self.now() - base)
     -- Floor: `rt` is an integer-seconds field. Flooring the window (instead
     -- of rounding) keeps cumulative reporting at or below the time actually
     -- spent reading even when injected clocks carry fractions.
-    if backlog > 0 then
-        return math.floor(math.min(MAX_SINGLE_REPORT_SECONDS, backlog))
+    if elapsed > 0 then
+        return math.floor(math.min(MAX_SINGLE_REPORT_SECONDS, elapsed))
     end
     return math.floor(math.min(MAX_SINGLE_REPORT_SECONDS, self:_interval()))
 end
 
 -- Exponential backoff for repeated report failures (2026-08-24 review R-C).
 -- The pipeline already fires up to 4 requests per tick; without a backoff a
--- weak network would keep draining at BACKLOG_TICK pace into a ~16 req/min
--- storm, and failed-request bursts look more suspicious than success bursts.
+-- weak network would keep retrying into a request storm, and failed-request
+-- bursts look more suspicious than success bursts.
 -- Ramp: 30s -> 60s -> 120s -> ... capped at 300s. _record_success() resets
 -- consecutive_failures, so the backoff clears as soon as a report is accepted.
 -- P1-2 (2026-08-26 翻页卡滞修复): cap lowered 300s -> 60s. With the P0-3
 -- retry-chain slimming, a failed tick now costs at most one request, so a
 -- shorter ramp no longer risks a request storm; the old 120-300s gaps showed
 -- up on-device as "stutter every 1-2 minutes" pacing that collided with page
--- turns. Watermark still guarantees no reading time is lost.
+-- turns.
 local function backoff_delay(consecutive_failures)
     if consecutive_failures <= 0 then
         return nil
@@ -419,10 +366,9 @@ local function backoff_delay(consecutive_failures)
     return math.min(60, 30 * math.floor(2 ^ (consecutive_failures - 1)))
 end
 
--- Tick cadence: normally one report per interval; while a backlog of unsent
--- reading time remains, tick at BACKLOG_TICK to drain it at a throttled pace.
--- After a failure the backoff takes precedence, so repeated failures never
--- hammer the server or drain the battery in a request storm.
+-- Tick cadence: one report per interval; after failures the backoff (or the
+-- S-12 sustained-streak stretch) takes precedence, so repeated failures
+-- never hammer the server or drain the battery in a request storm.
 function ReadReport:_next_tick_delay()
     local consecutive = self.consecutive_failures or 0
     local interval = self:_interval()
@@ -434,12 +380,6 @@ function ReadReport:_next_tick_delay()
     local backoff = backoff_delay(consecutive)
     if backoff then
         return backoff
-    end
-    if not self.watermark then
-        return interval
-    end
-    if self.now() - self.watermark > interval then
-        return BACKLOG_TICK_SECONDS
     end
     return interval
 end
@@ -459,21 +399,12 @@ function ReadReport:status()
         session_expired = self.session_expired == true,
         -- P2-F: circuit-breaker state for the status UI.
         failure_streak_paused = self.failure_streak_paused == true,
-        -- Unconfirmed (transport-failed) window tracking for the status UI.
-        uncertain_count = self._uncertain_window ~= nil
-            and self._uncertain_window.count or 0,
         -- Latched per-book fatal rejection code (see _apply_outcome).
         blocked_code = self.blocked_code,
         stop_reason = self.stop_reason,
         target_book_id = self.current_book_id,
         target_book_title = self.current_book_title,
         target_source = self.current_book_source,
-        -- Unsent (e.g. accumulated offline) reading time still being drained.
-        backlog_seconds = self.watermark
-            and math.max(0, self.now() - self.watermark) or nil,
-        -- F-03: offline time beyond the per-session re-attach cap, preserved
-        -- (not dropped) and drained across future sessions.
-        residual_backlog_seconds = self.residual_backlog_seconds,
     }
 end
 
@@ -696,74 +627,15 @@ function ReadReport:start(reason)
     -- P2-F: a fresh session re-arms the circuit breaker (a user re-start is
     -- an explicit "try again" gesture).
     self.failure_streak_paused = false
-    -- Start the accumulation clock. watermark tracks how much reading time the
-    -- server has already accepted; while the device is offline the tick leaves
-    -- it intact, so once back online the backlog is drained as a series of
-    -- small reports (the server discards oversized single reports).
-    -- Cross-session carry-over (pending_backlog fix): stop() snapshots the
-    -- unsent reading time up to last_active_at into pending_backlog_seconds
-    -- (per-book). start() re-attaches it by setting
-    --   watermark = now - pending_backlog_seconds
-    -- which puts the preserved offline reading time in front of now so ticks
-    -- can drain it, while the close→reopen gap (after last_active_at) is
-    -- never counted. last_time keeps meaning "last successful report at"
-    -- for the status UI.
+    -- Start the in-session accumulation clock: the baseline begins at now.
+    -- Nothing is carried over from a previous session — a fresh session
+    -- reports only the time actually spent reading from here on, and any
+    -- window a previous session could not confirm was discarded at its
+    -- failure. last_time keeps meaning "last successful report at" for the
+    -- status UI.
     self.last_time = nil
-    local config = self:_config()
     local now = self.now()
-    -- Per-book pending backlog carry-over (S-2/S-3/pending_backlog fix):
-    -- watermarks[book_id] holds { watermark, last_active, pending_backlog }.
-    -- On start() we only consume pending_backlog: it is the offline reading
-    -- time accumulated up to last_active_at at the previous stop(). The
-    -- watermark is rebuilt as (now - pending_backlog), which represents
-    -- "server-accepted time is pending_backlog seconds behind now". The
-    -- previous raw watermark value is intentionally NOT restored — restoring
-    -- it would re-introduce the close→reopen gap as reading time.
-    local watermarks = type(config.watermarks) == "table" and config.watermarks or {}
-    local entry = watermarks[tostring(book_id)]
-    local pending = (entry and tonumber(entry.pending_backlog)) or 0
-    -- F-03 (2026-10-05 audit): fold the preserved residual from previous
-    -- sessions back into the pool. The old code DROPPED everything beyond
-    -- the cap ("dropping excess", 10 events on device, peak 2,522s = 42
-    -- minutes of real reading lost per event).
-    local residual = (entry and tonumber(entry.residual_backlog)) or 0
-    local total_pending = pending + residual
-    if total_pending > 0 then
-        -- Re-attach the preserved offline reading time in front of now.
-        -- Cap at a conservative 3h (2026-08-24 review R-A, was 24h): normal
-        -- offline reading (weak-network reconnect, overnight airplane-mode
-        -- reading) stays far below 3h, and pending_backlog is consumed and
-        -- cleared on each start(), so it never accumulates across sessions.
-        -- Anything beyond 3h is either corrupted (flipped clock / malformed
-        -- config) or an un-human 24h-style stretch a single web session could
-        -- never produce — drop the excess rather than report it (reporting
-        -- 24h at once is a classic abnormal-usage flag server-side).
-        local cap = 3 * 3600
-        local capped = math.min(total_pending, cap)
-        if total_pending > cap then
-            entry.residual_backlog = total_pending - cap
-            log("warn", "backlog exceeds the per-session re-attach cap; excess preserved as residual:",
-                "total_pending=", tostring(total_pending), "cap=", tostring(cap),
-                "residual=", tostring(entry.residual_backlog))
-        else
-            entry.residual_backlog = nil
-        end
-        self.watermark = now - capped
-        self.pending_backlog_seconds = capped
-        self.residual_backlog_seconds = entry.residual_backlog
-    else
-        -- No pending backlog: start fresh at now.
-        self.watermark = now
-        self.pending_backlog_seconds = nil
-        self.residual_backlog_seconds = nil
-    end
-    self.last_active_at = now
-    self.watermark_book_id = book_id
-    -- Migration: clean up the legacy global watermark field.
-    if config.watermark ~= nil then
-        config.watermark = nil
-        pcall(function() self.settings:set("read_report", config) end)
-    end
+    self.watermark = now
     self.started_at = now
     self.waiting_count = 0
     -- P0-3: a new session must not inherit a stale-context flag (the
@@ -803,53 +675,18 @@ function ReadReport:stop(reason)
     self.state = reason == "suspend" and "suspended"
         or "stopped"
     self.stop_reason = reason
-    -- Persist the watermark and snapshot the unsent reading time accumulated
-    -- up to last_active_at into pending_backlog_seconds (pending_backlog fix).
-    -- On the next start() for this book, pending_backlog is re-attached in
-    -- front of now, preserving offline reading time across close/reopen
-    -- regardless of the gap, while the gap itself is never counted.
-    -- B1: book the un-sent session seconds as local offline reading time.
-    -- stop() runs on document close / suspend / book switch; the window
-    -- (start_or_watermark .. last_active_at) is real reading time regardless
-    -- of whether the report pipeline could confirm acceptance. The watermark
-    -- bookkeeping guarantees these seconds are still reported later; the
-    -- ledger keeps them visible offline in the meantime.
-    pcall(function()
-        if self.current_book_id and self.started_at then
-            local base = self.watermark or self.started_at
-            local session_seconds = math.max(0,
-                (self.last_active_at or self.now()) - base)
-            -- Cap at the reportable-session ceiling: anything the watermark
-            -- will later re-attach is booked here once; a fresh session
-            -- restarts from now, so this cannot double-book.
-            if session_seconds > 0 then
-                self.ledger:add(self.current_book_id,
-                    math.min(session_seconds, 24 * 3600), self.now())
-            end
-        end
-    end)
-    self.ledger:unschedule()
-    self:_persist_watermark()
-    -- Force flush on stop to ensure watermark is persisted (M-L9 fix)
-    if self._watermark_flush_pending or self.ledger._flush_pending then
-        self._watermark_flush_pending = false
-        self.ledger._flush_pending = false
-        pcall(function() self.settings:flush() end)
-    end
+    -- No offline persistence: the unsent window since the last accepted
+    -- report is discarded here (never booked, replayed, or re-attached by
+    -- a later session).
     -- P0-1B: force any deferred report-context flush before teardown so a
     -- stopped report never leaves the last position write on disk.
     if self._context_flush_pending then
         self._context_flush_pending = false
         pcall(function() self.settings:flush() end)
     end
-    -- S-05 (2026-09-05): release the coalesced-flush timers. stop() used to
-    -- leave them scheduled, keeping this instance alive up to 30s after
-    -- teardown; the forced flushes above already persisted everything.
-    if self._watermark_flush_fn then
-        self.scheduler:unschedule(self._watermark_flush_fn)
-        self._watermark_flush_scheduled = false
-        self._watermark_flush_fn = nil
-    end
+    -- S-05 (2026-09-05): release the coalesced context-flush timer. stop()
+    -- used to leave it scheduled, keeping this instance alive up to 30s
+    -- after teardown; the forced flush above already persisted everything.
     if self._context_flush_fn then
         self.scheduler:unschedule(self._context_flush_fn)
         self._context_flush_scheduled = false
@@ -876,25 +713,9 @@ end
 
 function ReadReport:on_resume()
     self.suspended = false
-    -- Advance watermark past the sleep duration so suspend time is not
-    -- reported as reading time (H-4 fix). Advancing watermark here shrinks
-    -- the (last_active_at - watermark) gap, which _persist_watermark()
-    -- reflects in pending_backlog — so suspend time is also excluded from
-    -- the cross-session snapshot (pending_backlog fix).
-    if self.suspended_at and self.watermark then
-        local sleep_duration = self.now() - self.suspended_at
-        if sleep_duration > SUSPEND_EXCLUDE_THRESHOLD_SECONDS then
-            self.watermark = math.min(self.now(), self.watermark + sleep_duration)
-            -- Refresh last_active_at to now: the resume itself is the most
-            -- recent reading activity boundary. _persist_watermark() uses
-            -- last_active_at to compute pending_backlog = max(0,
-            -- last_active_at - watermark); keeping it fresh ensures the
-            -- snapshot covers exactly the pre-suspend reading time, not
-            -- the sleep window.
-            self.last_active_at = self.now()
-            self:_persist_watermark()
-        end
-    end
+    -- Sleep time is excluded automatically: on_suspend stopped the session
+    -- and the next start() (via maybe_start below) re-bases the in-session
+    -- clock at the resume moment, so the sleep window is never reported.
     self.suspended_at = nil
     return self:maybe_start("resume")
 end
@@ -920,7 +741,7 @@ function ReadReport:_schedule_next(generation, task, delay)
     if self.generation == generation and self.task == task then
         delay = delay or self:_interval()
         -- 0-1s of additive millisecond jitter spreads every scheduled tick
-        -- (interval, backoff, backlog drain, page-defer) so consecutive
+        -- (interval, backoff, page-defer) so consecutive
         -- ticks never land on an exact fixed period; real reader sessions
         -- have natural wobble. Fractional seconds are honoured end to end
         -- (UIManager:scheduleIn works in the µs time domain).
@@ -931,12 +752,6 @@ function ReadReport:_schedule_next(generation, task, delay)
 end
 
 function ReadReport:_tick(generation, task)
-    -- Refresh last_active_at on every tick (pending_backlog fix): as long as
-    -- the report task is running (document open), the user is considered
-    -- active. This timestamp bounds the pending_backlog snapshot at stop()
-    -- to exactly the reading time accumulated so far, excluding any gap
-    -- after the last tick.
-    self.last_active_at = self.now()
     -- Detect undetected suspend: if the tick fired much later than expected,
     -- the device was likely sleeping without onSuspend firing. Reset
     -- last_time so the accumulated sleep duration is not reported as reading.
@@ -1084,8 +899,8 @@ function ReadReport:_budget_exceeded(deadline)
     return time.now() >= deadline
 end
 
--- S-03 (2026-09-05): wall-clock rollback guard. Domain math (watermark,
--- backlog) runs on os.time(); if the wall clock jumped backwards past the
+-- S-03 (2026-09-05): wall-clock rollback guard. Domain math (the in-session
+-- watermark) runs on os.time(); if the wall clock jumped backwards past the
 -- watermark (NTP correction / manual adjust), reporting would fabricate
 -- reading time — an anomaly the server can observe. The tick caller skips
 -- sending; the watermark keeps the already-accumulated time.
@@ -1209,67 +1024,6 @@ end
 -- Outcome application (parent side)
 -- ------------------------------------------------------------------
 
-function ReadReport:_persist_watermark()
-    if not self.watermark then return end
-    -- Use current_book_id if available, fall back to watermark_book_id
-    -- (set in start()) so on_resume() can persist watermark advancement
-    -- even after on_close_document() cleared current_book_id (S-4 fix).
-    local book_id = tostring(self.current_book_id or self.watermark_book_id or "")
-    if book_id == "" then return end
-    local ok, config = pcall(function()
-        return self.settings:get("read_report")
-    end)
-    if not ok or type(config) ~= "table" then return end
-    local watermarks = type(config.watermarks) == "table" and config.watermarks or {}
-    -- Snapshot the unsent reading time accumulated up to last_active_at.
-    -- This is the value start() will re-attach in front of now. Using
-    -- last_active_at (not now) is what excludes the close→reopen gap.
-    local last_active = self.last_active_at or self.now()
-    local pending = math.max(0, last_active - self.watermark)
-    -- F-03: fold any preserved residual into the snapshot so it rides
-    -- across sessions; the next start() re-splits it against the cap.
-    local existing_entry = watermarks[book_id]
-    if existing_entry and existing_entry.residual_backlog then
-        pending = pending + (tonumber(existing_entry.residual_backlog) or 0)
-    end
-    -- Keep self.pending_backlog_seconds in sync with the persisted value so
-    -- _apply_outcome can clear it once the backlog is drained.
-    self.pending_backlog_seconds = pending > 0 and pending or nil
-    watermarks[book_id] = {
-        watermark = self.watermark,
-        last_active = last_active,
-        pending_backlog = self.pending_backlog_seconds,
-    }
-    config.watermarks = watermarks
-    -- Migration: clean up legacy global watermark field.
-    config.watermark = nil
-    local ok_set, err = pcall(function()
-        self.settings:set("read_report", config)
-    end)
-    if not ok_set then
-        log("warn", "persist read report watermark failed:", tostring(err))
-        return
-    end
-    -- Coalesce flush: mark dirty and schedule a single deferred flush
-    -- instead of writing on every tick (M-L9 fix).
-    self._watermark_flush_pending = true
-    if not self._watermark_flush_scheduled then
-        self._watermark_flush_scheduled = true
-        -- S-05 (2026-09-05): keep the closure reachable so stop() can
-        -- unschedule it (previously an anonymous closure that pinned the
-        -- instance for up to 30s after teardown).
-        self._watermark_flush_fn = function()
-            self._watermark_flush_scheduled = false
-            self._watermark_flush_fn = nil
-            if self._watermark_flush_pending then
-                self._watermark_flush_pending = false
-                pcall(function() self.settings:flush() end)
-            end
-        end
-        self.scheduler:scheduleIn(30, self._watermark_flush_fn)
-    end
-end
-
 function ReadReport:_apply_outcome(outcome)
     if type(outcome) ~= "table" then
         self:_set_error("report job returned no result", "job", "read report job failed:")
@@ -1285,27 +1039,10 @@ function ReadReport:_apply_outcome(outcome)
         self.last_renewal_status = outcome.renewal_status
     end
     if outcome.accepted then
-        -- An accepted report confirms the in-flight window; the uncertain
-        -- tracking starts fresh.
-        self._uncertain_window = nil
-        -- Advance the watermark by the amount the server just accepted. The
-        -- remaining (now - watermark) backlog is drained by the next ticks.
-        -- _persist_watermark() recomputes pending_backlog = max(0,
-        -- last_active_at - watermark); once the backlog is fully drained
-        -- (watermark catches up to last_active_at), pending_backlog is
-        -- cleared automatically (pending_backlog fix).
+        -- Advance the in-session baseline by the amount the server just
+        -- accepted, so later ticks never re-report the same seconds.
         if self.watermark and outcome.reported_seconds then
             self.watermark = self.watermark + outcome.reported_seconds
-            self:_persist_watermark()
-            -- B1: book the accepted seconds locally (per-book, per-day).
-            -- The official client does the same on every accepted report so
-            -- the local ledger mirrors what the server acknowledged.
-            pcall(function()
-                if self.current_book_id then
-                    self.ledger:add(self.current_book_id,
-                        outcome.reported_seconds, self.now())
-                end
-            end)
         end
         if outcome.position_used ~= nil then
             self.last_accepted_position = outcome.position_used
@@ -1313,43 +1050,25 @@ function ReadReport:_apply_outcome(outcome)
         self:_record_success({ synckey = outcome.has_synckey and true or nil })
         return true
     end
-    -- Uncertain-window handling (write-request discipline): only
-    -- transport-kind failures have unknowable dispatch state — the request
-    -- may have committed even though no confirmation arrived. Definite
-    -- outcomes (server/auth/context/renewal/budget/job rejections) reset
-    -- the tracking: their window provably never landed and stays
-    -- replayable.
-    if outcome.error_kind == "transport" and outcome.reported_seconds ~= nil
-        and self.watermark ~= nil then
-        local window = self._uncertain_window
-        if window and window.base == self.watermark
-            and window.seconds == outcome.reported_seconds then
-            window.count = window.count + 1
-        else
-            window = {
-                base = self.watermark,
-                seconds = outcome.reported_seconds,
-                count = 1,
-            }
-        end
-        self._uncertain_window = window
-        if window.count >= UNCERTAIN_WINDOW_LIMIT then
-            self.watermark = self.watermark + outcome.reported_seconds
-            self:_persist_watermark()
-            self._uncertain_window = nil
-            log("warn",
-                "read report window unconfirmed twice, dropping it without ledger:",
-                "base=", tostring(window.base),
-                "seconds=", tostring(window.seconds))
-        end
-    else
-        self._uncertain_window = nil
+    if outcome.error_kind == "budget" then
+        -- Local pacing refused the send before anything reached the
+        -- network: not link evidence, so neither the baseline nor the
+        -- failure streak moves (the tick loop re-checks shortly and the
+        -- unsent seconds stay pending).
+        return false
+    end
+    -- No offline persistence: a window whose outcome failed or stayed
+    -- unconfirmed (transport failure) is discarded outright — the in-session
+    -- baseline jumps to now, so the window is never replayed or re-sent by a
+    -- later tick. A zero-second window (position-only uploads) leaves the
+    -- baseline untouched: there is no window to drop, and the tick's
+    -- accumulated time is still pending.
+    if (outcome.reported_seconds or 0) > 0 then
+        self.watermark = self.now()
     end
     -- A per-book fatal code stops this book's report loop immediately: the
     -- rejection is persistent, so every further tick would repeat it. The
-    -- latch is cleared by start() when a different book is opened; the
-    -- watermark/pending bookkeeping in stop() still preserves the unsent
-    -- reading time for when the book becomes reportable again.
+    -- latch is cleared by start() when a different book is opened.
     if outcome.error_kind == "fatal_book" then
         local code = outcome.fatal_code or ErrorCodes.extract_code(outcome.error)
         self.blocked_book_id = self.current_book_id
@@ -1510,13 +1229,14 @@ function ReadReport:_run_pipeline(book_id, opts)
         return outcome
     end
 
-    -- A position-less heartbeat the server refuses is latched off for the
-    -- rest of the session (the next ticks send the web-reader-identical
-    -- full payload). Skip renewal/retry for this tick — the window is not
-    -- replayed in-tick. Auth-shaped rejections do NOT disable heartbeats:
-    -- they say the session is broken, nothing about the payload shape.
+    -- A position-less heartbeat the server refuses is latched off for THIS
+    -- BOOK for the rest of the session (the next ticks for it send the
+    -- web-reader-identical full payload; other books are unaffected). Skip
+    -- renewal/retry for this tick — the window is not replayed in-tick.
+    -- Auth-shaped rejections do NOT disable heartbeats: they say the session
+    -- is broken, nothing about the payload shape.
     if self._last_send_time_only and not is_auth_error_body(result) then
-        self.time_only_rejected = true
+        self.time_only_rejected_books[tostring(book_id)] = true
         outcome.error = failure
         outcome.error_kind = "server"
         outcome.error_prefix = "read report time_only heartbeat rejected:"
@@ -1910,10 +1630,15 @@ function ReadReport:_send(book_id, book, position, elapsed_seconds)
         book.read_session_entered_at = self.now()
         book.read_session_id = self.session_id
     end
-    -- Heartbeat discipline: when the live position matches the last accepted
-    -- report, the tick sends a position-less heartbeat (time_only) instead of
-    -- re-reporting an unchanged position; a changed position reports in full.
-    local time_only = not self.time_only_rejected
+    -- Heartbeat discipline: when the host enables it
+    -- (read_report.time_only_enabled, default false for server-side
+    -- compatibility) and the live position matches the last accepted
+    -- report, the tick sends a position-less heartbeat (time_only) instead
+    -- of re-reporting an unchanged position; a changed position reports in
+    -- full. A book whose heartbeat the server once refused keeps the full
+    -- payload for the rest of the session.
+    local time_only = self:_config().time_only_enabled == true
+        and not self.time_only_rejected_books[tostring(book_id)]
         and self:_position_unchanged(book) == true
     self._last_send_time_only = time_only
     local payload = self:build_payload(

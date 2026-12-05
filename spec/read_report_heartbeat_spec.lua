@@ -1,7 +1,9 @@
 -- Unit tests for the read-report heartbeat/cadence layer (60s interval with
 -- 0-1s additive jitter, floored report windows, and the time_only heartbeat:
--- position-less payload while the position matches the last accepted report,
--- full payload on any change, rejection latch fallback).
+-- a position-less payload while the position matches the last accepted
+-- report, OFF by default (read_report.time_only_enabled, server-side
+-- compatibility), full payload on any change or when the server refuses the
+-- shape — refusal is remembered per book for the session).
 --
 -- weread.lib.read_report is loaded fresh against a capture-style protocol
 -- stub (make_read_payload/make_enter_read_payload record their options);
@@ -192,8 +194,21 @@ describe("ReadReport heartbeat cadence (60s + millisecond jitter)", function()
 end)
 
 describe("ReadReport time_only heartbeat", function()
-    it("sends a position-less heartbeat while the position is unchanged", function()
+    it("sends the full payload by default (heartbeat disabled)", function()
         local report, harness = new_report()
+        local book = make_book(report.session_id)
+        report.last_accepted_position = {
+            chapter_uid = "c1", chapter_idx = 2,
+            chapter_offset = 100, progress = 22,
+        }
+        report:_send("B1", book, nil, 60)
+        assert.equals(1, #harness.sent)
+        assert.equals(false, harness.sent[1].time_only)
+        assert.equals(false, report._last_send_time_only)
+    end)
+
+    it("sends a position-less heartbeat while the position is unchanged", function()
+        local report, harness = new_report({ time_only_enabled = true })
         report.last_accepted_position = {
             chapter_uid = "c1", chapter_idx = 2,
             chapter_offset = 100, progress = 22,
@@ -207,7 +222,7 @@ describe("ReadReport time_only heartbeat", function()
     end)
 
     it("tolerates page-rounding drift on offset and progress", function()
-        local report, harness = new_report()
+        local report, harness = new_report({ time_only_enabled = true })
         report.last_accepted_position = {
             chapter_uid = "c1", chapter_idx = 2,
             chapter_offset = 100, progress = 22,
@@ -220,7 +235,7 @@ describe("ReadReport time_only heartbeat", function()
     end)
 
     it("sends a full payload when the position changes", function()
-        local report, harness = new_report()
+        local report, harness = new_report({ time_only_enabled = true })
         report.last_accepted_position = {
             chapter_uid = "c1", chapter_idx = 2,
             chapter_offset = 100, progress = 22,
@@ -233,18 +248,18 @@ describe("ReadReport time_only heartbeat", function()
     end)
 
     it("sends a full payload before any accepted report exists", function()
-        local report, harness = new_report()
+        local report, harness = new_report({ time_only_enabled = true })
         local book = make_book(report.session_id)
         report:_send("B1", book, nil, 60)
         assert.equals(false, harness.sent[1].time_only)
     end)
 
-    it("latches heartbeat mode off when the server refuses it", function()
+    it("latches the refusal per book when the server refuses the shape", function()
         local responses = {
             { succ = false, errCode = -3022, errMsg = "rejected" },
             { succ = true },
         }
-        local report, harness = new_report(nil, responses)
+        local report, harness = new_report({ time_only_enabled = true }, responses)
         local book = make_book(report.session_id)
         report.ensure_context = function(_s, _book_id, _force, _deadline)
             return book
@@ -260,7 +275,7 @@ describe("ReadReport time_only heartbeat", function()
         })
         assert.equals(false, outcome.accepted)
         assert.equals("server", outcome.error_kind)
-        assert.equals(true, report.time_only_rejected)
+        assert.equals(true, report.time_only_rejected_books["B1"])
         -- No renewal or in-tick retry: the refused window is not replayed.
         assert.equals(1, #harness.sent)
         assert.is_false(outcome.renew_attempted)
@@ -277,11 +292,31 @@ describe("ReadReport time_only heartbeat", function()
         assert.equals(100, outcome.position_used.chapter_offset)
     end)
 
+    it("keeps other books on the heartbeat after one book is refused", function()
+        local report, harness = new_report({ time_only_enabled = true })
+        report.last_accepted_position = {
+            chapter_uid = "c1", chapter_idx = 2,
+            chapter_offset = 100, progress = 22,
+        }
+        local book_b1 = make_book(report.session_id)
+        report:_send("B1", book_b1, nil, 60)
+        assert.equals(true, harness.sent[1].time_only)
+        -- The server refuses B1's heartbeat: B1 is latched for the session…
+        report.time_only_rejected_books["B1"] = true
+        report:_send("B1", book_b1, nil, 60)
+        assert.equals(false, harness.sent[2].time_only)
+        -- …but a different book keeps the position-less heartbeat.
+        local book_b2 = make_book(report.session_id)
+        book_b2.chapter_uid = "c1"
+        report:_send("B2", book_b2, nil, 60)
+        assert.equals(true, harness.sent[3].time_only)
+    end)
+
     it("keeps heartbeat mode on auth-shaped rejections", function()
         local responses = {
             { succ = false, errCode = -2012, errMsg = "login timeout" },
         }
-        local report, harness = new_report(nil, responses)
+        local report, harness = new_report({ time_only_enabled = true }, responses)
         local book = make_book(report.session_id)
         report.ensure_context = function(_s, _book_id, _force, _deadline)
             return book
@@ -296,7 +331,7 @@ describe("ReadReport time_only heartbeat", function()
             elapsed_seconds = 60,
         })
         assert.equals("auth", outcome.error_kind)
-        assert.equals(false, report.time_only_rejected)
+        assert.equals(nil, report.time_only_rejected_books["B1"])
         assert.equals(1, #harness.sent)
         assert.equals(true, harness.sent[1].time_only)
     end)
@@ -374,16 +409,7 @@ describe("ReadReport per-book fatal codes (C)", function()
         local book = make_book(report.session_id)
         report.ensure_context = function() return book end
         assert.is_true(report:start("spec"))
-        local ledger_calls = {}
-        report.ledger = {
-            add = function(_self, book_id, seconds)
-                ledger_calls[#ledger_calls + 1] = {
-                    book_id = book_id, seconds = seconds }
-            end,
-            unschedule = function() end,
-        }
         harness.set_now(harness.get_now() + 120)
-        report.last_active_at = harness.get_now()
         local scheduled_after_start = #harness.scheduled
         local outcome = report:_run_pipeline("B1", {
             allow_renewal = false, position = nil, elapsed_seconds = 60 })
@@ -393,14 +419,10 @@ describe("ReadReport per-book fatal codes (C)", function()
         assert.equals("B1", report.blocked_book_id)
         assert.equals(-2003, report.blocked_code)
         assert.is_nil(report.task)
-        -- the stopped loop schedules no further ticks: the only new entry is
-        -- stop()'s coalesced watermark-flush timer (30s), no tick reschedule
-        assert.equals(scheduled_after_start + 1, #harness.scheduled)
+        -- the stopped loop schedules no further ticks: nothing is scheduled
+        -- by stop() either (no offline flush timers exist any more)
+        assert.equals(scheduled_after_start, #harness.scheduled)
         assert.is_nil(report.next_tick_expected)
-        -- the unsent session seconds are still booked locally by stop()
-        assert.equals(1, #ledger_calls)
-        assert.equals("B1", ledger_calls[1].book_id)
-        assert.equals(120, ledger_calls[1].seconds)
     end)
 
     it("refuses the blocked book in start() and recovers on book change", function()

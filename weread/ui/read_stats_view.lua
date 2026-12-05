@@ -428,62 +428,6 @@ end
 -- Assembly
 -- ---------------------------------------------------------------------------
 
--- B1: local ledger card. Shows the device-side booked reading time next to
--- the server period total; a big local surplus means reports are being
--- swallowed (or the device reads far more offline than the server sees).
-function ReadStatsView:buildLedgerCard()
-    local ledger = self.data.local_ledger
-    if type(ledger) ~= "table" or type(ledger.total) ~= "number" then
-        return nil
-    end
-    local f = self.fonts
-    local content = VerticalGroup:new{ align = "left", self:widthPin() }
-    table.insert(content, self:cardTitle(_("Local reading ledger")))
-
-    local total_text = format_duration(ledger.total)
-    local server_text = format_duration(ledger.server_total or 0)
-    table.insert(content, self:kvLine(_("Booked on device"), total_text))
-    table.insert(content, VerticalSpan:new{ width = Size.padding.small })
-    table.insert(content, self:kvLine(_("Accepted by server (period)"), server_text))
-
-    -- P1 (2026-09-17, three-way reconciliation): KOReader's built-in
-    -- statistics as the device-metric reference. Shown only when the optional
-    -- read-only probe succeeded (weread/lib/ko_stats.lua): statistics plugin
-    -- disabled or db absent -> row hidden, card degrades to the B1 layout.
-    -- Scope note: the probe sums ALL books (statistics.db has no weread
-    -- book_id) — the right granularity for attribution ("did the device-side
-    -- engine record anything at all"), not an exact weread-only figure.
-    if ledger.ko_total then
-        table.insert(content, VerticalSpan:new{ width = Size.padding.small })
-        table.insert(content, self:kvLine(
-            _("KOReader statistics (all books, device metric)"),
-            format_duration(ledger.ko_total)))
-    end
-
-    -- P2: metric-mismatch disclaimer. The numbers on this card run on
-    -- different engines (server aggregation vs report-tick ledger vs KOReader
-    -- page-dwell statistics), so they are NOT expected to agree; the card's
-    -- warning value is the gap's TREND, not its absolute size.
-    table.insert(content, VerticalSpan:new{ width = Size.padding.small })
-    table.insert(content, TextBoxWidget:new{
-        text = _("These times come from different engines (WeRead server vs device-side) and are not expected to match; watch the gap's trend rather than its exact size."),
-        face = f.small,
-        width = self.content_width,
-    })
-
-    local delta = (ledger.total or 0) - (ledger.server_total or 0)
-    if delta > 0 then
-        table.insert(content, VerticalSpan:new{ width = Size.padding.small })
-        table.insert(content, TextBoxWidget:new{
-            text = T(_("Device has %1 more booked reading time than the server shows. Unsent backlog is normally drained automatically; a gap that keeps growing means reports are not getting through."),
-                format_duration(delta)),
-            face = f.small,
-            width = self.content_width,
-        })
-    end
-    return self:makeCard(content)
-end
-
 function ReadStatsView:buildContent()
     local page = VerticalGroup:new{ align = "left" }
     local function add(card)
@@ -494,7 +438,6 @@ function ReadStatsView:buildContent()
         table.insert(page, card)
     end
     add(self:buildOverviewCard())
-    add(self:buildLedgerCard())
     add(self:buildChartCard())
     add(self:buildRankCard())
     add(self:buildPreferenceCard())

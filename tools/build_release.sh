@@ -8,7 +8,7 @@
 # entirely. --prefix enforces the wrapper; keep it, always.
 #
 # Runtime manifest (device loads nothing else): main.lua, _meta.lua,
-# reader_menu_order.lua, docs, weread/, tools/clear_stale_backlog.lua.
+# reader_menu_order.lua, docs, weread/.
 # Dev assets (spec/, dev/, module-map.json, tools/*.py, .github/, ...) and
 # local-only files (handoffs/, .workbuddy/, *.zip) never enter the package.
 set -euo pipefail
@@ -43,7 +43,7 @@ fi
 
 git archive --format=zip --prefix="weread_K4.koplugin/" -o "$out" HEAD -- \
     main.lua _meta.lua reader_menu_order.lua README.md ChangeLog.md \
-    LICENSE NOTICE weread tools/clear_stale_backlog.lua
+    LICENSE NOTICE weread
 
 # P0-b (2026-10-26 unified review v2): every release package ships with its
 # sha256 digest next to it. The v8.1 first release was a hand-made flat zip

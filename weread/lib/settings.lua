@@ -93,6 +93,10 @@ local defaults = {
         -- automatically; no migration code needed).
         interval_seconds = 60,
         report_on_open = true,
+        -- Position-less heartbeat (time_only) payloads: off by default for
+        -- server-side compatibility (some deployments refuse the shape);
+        -- the default always sends the full web-reader-identical payload.
+        time_only_enabled = false,
     },
     shelf = {
         sort_order = "time_desc",
@@ -123,15 +127,6 @@ local function clear_auth_store(store)
     store:saveSetting("wr_ticket", "")
     store:saveSetting("wr_wrpa", "")
     store:saveSetting("account", deepcopy(defaults.account))
-    -- 风控/WeLite v1.0.4 同源（2026-10-07 分析）：账号切换必须一并清除按
-    -- 账号累计的阅读时间记录——watermarks（含 pending_backlog）与 ledgers
-    -- 只按 book_id 键控，不清则旧账号的离线时长会以新账号身份进入上报。
-    local rr = store:readSetting("read_report")
-    if type(rr) == "table" then
-        rr.watermarks = nil
-        rr.ledgers = nil
-        store:saveSetting("read_report", rr)
-    end
 end
 
 -- N-3: the 0600-file counterpart of clear_auth_store. Clears the in-memory
@@ -280,6 +275,19 @@ function Settings:new()
             end
             legacy_changed = true
         end
+    end
+    -- Legacy offline-reporting state (per-book watermark/pending backlog
+    -- snapshots and the local reading-time ledger) is no longer used by the
+    -- plugin; strip it once so configs saved by older versions load cleanly.
+    local stored_rr = obj.store:readSetting("read_report", nil)
+    if type(stored_rr) == "table"
+        and (stored_rr.watermarks ~= nil or stored_rr.ledgers ~= nil
+            or stored_rr.watermark ~= nil) then
+        stored_rr.watermarks = nil
+        stored_rr.ledgers = nil
+        stored_rr.watermark = nil
+        obj.store:saveSetting("read_report", stored_rr)
+        legacy_changed = true
     end
     local stored_auth_version = tonumber(obj.store:readSetting("auth_schema_version", 0)) or 0
     if stored_auth_version < Settings.AUTH_SCHEMA_VERSION then
