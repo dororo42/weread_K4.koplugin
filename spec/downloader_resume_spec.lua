@@ -428,6 +428,67 @@ describe("Downloader session-error short-circuit (F-05)", function()
     end)
 end)
 
+-- C (per-book fatal codes): a chapter rejection carrying a fatal error_code
+-- (weread/lib/error_codes.lua) rejects the book itself — every remaining
+-- chapter would get the same per-book rejection, so the job terminates
+-- immediately with book_blocked_<code> instead of grinding through retries.
+describe("Downloader per-book fatal code short-circuit (C)", function()
+    teardown(__CLEAR)
+
+    before_each(function()
+        for key in pairs(memfs) do memfs[key] = nil end
+        progress_store = {}
+        progress_seq = 0
+        fetch_calls = 0
+        cancel_after_uid = nil
+        dl_ref = nil
+        _G.__SPEC_DIALOGS = nil
+        patch_content_for_memfs()
+    end)
+
+    it("terminates the job on a fatal book code without retry", function()
+        dl_ref = new_downloader()
+        local real_fetch = Content.fetch_single_chapter_source
+        Content.fetch_single_chapter_source = function(_c, _s, _b, _chapter)
+            fetch_calls = fetch_calls + 1
+            error("/web/book/chapter/e_0 failed: HTTP 403, error_code=-2003")
+        end
+        local completed = {}
+        dl_ref:start(BOOK, CHAPTERS, "book", {
+            on_complete = function(ok, value) completed = { ok, value } end,
+        })
+        -- one attempt only — no retry, no further chapters
+        assert.equals(1, fetch_calls)
+        assert.is_false(completed[1])
+        assert.equals("book_blocked_-2003", completed[2])
+        -- progress persisted so the remaining chapters can resume later
+        assert.is_not_nil(memfs["/mem/.dl/progress.json"])
+        Content.fetch_single_chapter_source = real_fetch
+    end)
+
+    it("still retries a non-fatal error_code once", function()
+        dl_ref = new_downloader()
+        local real_fetch = Content.fetch_single_chapter_source
+        local attempts = 0
+        Content.fetch_single_chapter_source = function(_c, _s, _b, chapter)
+            fetch_calls = fetch_calls + 1
+            attempts = attempts + 1
+            if attempts == 1 then
+                error("/web/book/chapter/e_0 failed: HTTP 400, error_code=-1000")
+            end
+            return "<body>" .. tostring(chapter.chapterUid) .. "</body>"
+        end
+        local completed = {}
+        dl_ref:start(BOOK, CHAPTERS, "book", {
+            on_complete = function(ok, value) completed = { ok, value } end,
+        })
+        -- -1000 is not a per-book fatal code: fail + retry recovers
+        assert.equals(4, fetch_calls)
+        assert.is_true(completed[1])
+        Content.fetch_single_chapter_source = real_fetch
+    end)
+end)
+
 -- F-18 (2026-10-05 audit): a completed download must never overwrite an
 -- existing catalog with the downloaded subset — with a skipped chapter the
 -- subset is smaller, and percent math + next-chapter prefetch use the full

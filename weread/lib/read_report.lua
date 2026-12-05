@@ -2,6 +2,7 @@ local Content = require("weread.lib.content")
 local WeRead = require("weread.lib.protocol")
 local PluginUtil = require("weread.lib.plugin_util")
 local StatsLedger = require("weread.lib.stats_ledger")
+local ErrorCodes = require("weread.lib.error_codes")
 
 local logger = require("weread.lib.logger").scoped("ReadReport")
 
@@ -332,6 +333,11 @@ function ReadReport:new(options)
         -- Unconfirmed (transport-failed) window tracking — see
         -- UNCERTAIN_WINDOW_LIMIT and _apply_outcome.
         _uncertain_window = nil,
+        -- Latched per-book fatal rejection (weread/lib/error_codes.lua):
+        -- the server persistently rejects this book, so its report loop is
+        -- stopped and start() refuses it until a different book is opened.
+        blocked_book_id = nil,
+        blocked_code = nil,
         waiting_count = 0,
         started_at = nil,
         -- Watermark of reading time already accepted by the server. Reading
@@ -456,6 +462,8 @@ function ReadReport:status()
         -- Unconfirmed (transport-failed) window tracking for the status UI.
         uncertain_count = self._uncertain_window ~= nil
             and self._uncertain_window.count or 0,
+        -- Latched per-book fatal rejection code (see _apply_outcome).
+        blocked_code = self.blocked_code,
         stop_reason = self.stop_reason,
         target_book_id = self.current_book_id,
         target_book_title = self.current_book_title,
@@ -656,6 +664,21 @@ function ReadReport:start(reason)
     local book_id, title, source = self:resolve_target()
     if not self:_config().enabled or self.suspended or not book_id then
         return false
+    end
+    -- A latched fatal rejection is per-book: the same book is refused
+    -- (retrying repeats the server's rejection), while a different book
+    -- clears the latch and starts normally.
+    if self.blocked_book_id ~= nil then
+        if tostring(book_id) == tostring(self.blocked_book_id) then
+            self:_log_skip("book blocked by server code "
+                .. tostring(self.blocked_code))
+            return false
+        end
+        log("info", "read report blocked latch cleared on book change:",
+            "previous_book_id=", tostring(self.blocked_book_id),
+            "new_book_id=", tostring(book_id))
+        self.blocked_book_id = nil
+        self.blocked_code = nil
     end
 
     self.generation = self.generation + 1
@@ -1322,6 +1345,24 @@ function ReadReport:_apply_outcome(outcome)
     else
         self._uncertain_window = nil
     end
+    -- A per-book fatal code stops this book's report loop immediately: the
+    -- rejection is persistent, so every further tick would repeat it. The
+    -- latch is cleared by start() when a different book is opened; the
+    -- watermark/pending bookkeeping in stop() still preserves the unsent
+    -- reading time for when the book becomes reportable again.
+    if outcome.error_kind == "fatal_book" then
+        local code = outcome.fatal_code or ErrorCodes.extract_code(outcome.error)
+        self.blocked_book_id = self.current_book_id
+        self.blocked_code = code
+        self:_set_error(outcome.error or "unknown report failure",
+            outcome.error_kind, outcome.error_prefix)
+        log("warn", "read report stopped: server persistently rejected this book:",
+            "book_id=", tostring(self.current_book_id),
+            "code=", tostring(code))
+        self:stop("server_code_" .. tostring(code))
+        self.state = "blocked"
+        return false
+    end
     self:_set_error(outcome.error or "unknown report failure",
         outcome.error_kind or "error",
         outcome.error_prefix)
@@ -1455,6 +1496,20 @@ function ReadReport:_run_pipeline(book_id, opts)
 
     local failure = response_summary(self.client, result, http_code)
 
+    -- A per-book fatal code (weread/lib/error_codes.lua) rejects the book
+    -- itself: renewal and in-tick retries would repeat the same rejection.
+    -- Short-circuit here; _apply_outcome stops this book's loop and latches
+    -- the code for the status UI. Checked before the heartbeat latch — the
+    -- rejection is about the book, not the payload shape.
+    local fatal_code = ErrorCodes.extract_code(failure)
+    if fatal_code ~= nil and ErrorCodes.is_fatal(fatal_code) then
+        outcome.error = failure
+        outcome.error_kind = "fatal_book"
+        outcome.fatal_code = fatal_code
+        outcome.error_prefix = "read report fatal book code:"
+        return outcome
+    end
+
     -- A position-less heartbeat the server refuses is latched off for the
     -- rest of the session (the next ticks send the web-reader-identical
     -- full payload). Skip renewal/retry for this tick — the window is not
@@ -1580,9 +1635,20 @@ function ReadReport:_run_pipeline(book_id, opts)
             and final_body.synckey ~= nil or false
         return outcome
     end
-    outcome.error = failure .. "; final=" .. (final_ok
+    local final_summary = final_ok
         and response_summary(self.client, final_result, final_code)
-        or tostring(final_result))
+        or tostring(final_result)
+    outcome.error = failure .. "; final=" .. final_summary
+    -- The final retry is the server's latest answer: a fatal code there
+    -- classifies the whole attempt (the first send's non-fatal code is
+    -- already embedded earlier in the error string and must not mask it).
+    local final_fatal_code = ErrorCodes.extract_code(final_summary)
+    if final_fatal_code ~= nil and ErrorCodes.is_fatal(final_fatal_code) then
+        outcome.error_kind = "fatal_book"
+        outcome.fatal_code = final_fatal_code
+        outcome.error_prefix = "read report fatal book code:"
+        return outcome
+    end
     -- P1-C: classify the final retry the same way as the first attempt.
     outcome.error_kind = not final_ok and "transport"
         or (is_auth_error_body(final_result) and "auth" or "server")

@@ -103,6 +103,8 @@ function M:showReportStatus()
     local status
     if state == "offline" then
         status = _("Offline")
+    elseif state == "blocked" then
+        status = _("Blocked by server")
     elseif state == "suspended" then
         status = _("Suspended")
     elseif state == "waiting_for_progress" then
@@ -136,7 +138,12 @@ function M:showReportStatus()
             msg = msg .. "\n" .. T(_("Pending (offline): %1 min"), backlog_min)
         end
     end
-    if report_status.session_expired then
+    if report_status.blocked_code ~= nil then
+        -- Per-book fatal rejection: the most actionable headline — the fix
+        -- is switching books, not re-login or waiting.
+        msg = T(_("The server rejected this book (code %1); reporting for it has stopped. Open another book to continue."),
+            tostring(report_status.blocked_code)) .. "\n" .. msg
+    elseif report_status.session_expired then
         -- P1-C (2026-09-18): make "needs login" the headline instead of a
         -- generic error, so an expired session is actionable at a glance.
         msg = _("Session expired: please re-login (scan the QR code)") .. "\n"

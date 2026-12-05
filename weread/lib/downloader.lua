@@ -20,6 +20,7 @@ local time = require("ui/time")
 local T = require("ffi/util").template
 
 local Content = require("weread.lib.content")
+local ErrorCodes = require("weread.lib.error_codes")
 local ForegroundBarrier = require("weread.lib.foreground_barrier")
 local DownloadDialog = require("weread.ui.download_dialog")
 local Footnotes = require("weread.lib.footnotes")
@@ -949,6 +950,32 @@ end
 function Downloader:_failChapter(dl, err)
     local chapter = dl.chapters[dl.index]
     local uid = tostring(chapter and chapter.chapterUid or dl.index)
+    -- A per-book fatal server code (weread/lib/error_codes.lua) means the
+    -- server rejects this book itself: the outcome for every remaining
+    -- chapter is the same rejection. Terminate the job like the session
+    -- path does and surface the code instead of grinding through retries.
+    local fatal_code = ErrorCodes.extract_code(err)
+    if fatal_code ~= nil and ErrorCodes.is_fatal(fatal_code) then
+        logger.warn("chapter download aborted: per-book fatal server code, terminating job:",
+            "index=", tostring(dl.index) .. "/" .. tostring(dl.total),
+            "chapter_uid=", uid, "code=", tostring(fatal_code),
+            "error=", log_error(err))
+        dl.current = nil
+        self:_saveProgress(dl)
+        if dl.progress_dialog then
+            dl.progress_dialog:close()
+            dl.progress_dialog = nil
+        end
+        self:_releaseStandby(dl)
+        self:_notifyCompletion(dl, false, "book_blocked_" .. tostring(fatal_code))
+        self:_finishJob(dl)
+        if not dl.prefetch then
+            self.show_info(T(
+                _("Download stopped: the server rejected this book (code %1). The remaining chapters were not downloaded.\n%2"),
+                tostring(fatal_code), display_error(err)))
+        end
+        return
+    end
     -- F-05: a session-shaped error terminates the whole job immediately —
     -- the outcome for every remaining chapter is already known. Progress is
     -- persisted first so "Resume" keeps the chapters that did land.

@@ -322,3 +322,107 @@ describe("ReadReport time_only heartbeat", function()
         }))
     end)
 end)
+
+-- C (per-book fatal codes): a fatal error_code rejects the book itself, so
+-- the pipeline short-circuits (no renewal, no in-tick retry), the tick stops
+-- the book's loop with state "blocked", and start() refuses the same book
+-- until a different one is opened.
+describe("ReadReport per-book fatal codes (C)", function()
+    it("short-circuits the pipeline on a fatal first-send code", function()
+        local responses = {
+            { succ = false, errCode = -2003, errMsg = "rejected" },
+        }
+        local report, harness = new_report(nil, responses)
+        local book = make_book(report.session_id)
+        report.ensure_context = function(_s, _book_id, _force, _deadline)
+            return book
+        end
+        local outcome = report:_run_pipeline("B1", {
+            allow_renewal = true, position = nil, elapsed_seconds = 60 })
+        assert.equals("fatal_book", outcome.error_kind)
+        assert.equals(-2003, outcome.fatal_code)
+        assert.is_false(outcome.renew_attempted)
+        assert.equals(1, #harness.sent)
+        assert.truthy(tostring(outcome.error):find("error_code=-2003", 1, true))
+    end)
+
+    it("classifies a fatal code on the final retry after renewal", function()
+        local responses = {
+            { succ = false, errCode = -9999, errMsg = "transient" },
+            { succ = false, errCode = -2040, errMsg = "blocked" },
+        }
+        local report, harness = new_report(nil, responses)
+        report.client.renew_cookie = function(_self) return { succ = true } end
+        local book = make_book(report.session_id)
+        report.ensure_context = function(_s, _book_id, _force, _deadline)
+            return book
+        end
+        local outcome = report:_run_pipeline("B1", {
+            allow_renewal = true, position = nil, elapsed_seconds = 60 })
+        assert.equals("fatal_book", outcome.error_kind)
+        -- the FIRST send's -9999 must not mask the final -2040
+        assert.equals(-2040, outcome.fatal_code)
+        assert.equals(true, outcome.renew_attempted)
+        assert.equals(2, #harness.sent)
+    end)
+
+    it("stops the loop and latches the book on the fatal outcome", function()
+        local responses = {
+            { succ = false, errCode = -2003, errMsg = "rejected" },
+        }
+        local report, harness = new_report(nil, responses)
+        local book = make_book(report.session_id)
+        report.ensure_context = function() return book end
+        assert.is_true(report:start("spec"))
+        local ledger_calls = {}
+        report.ledger = {
+            add = function(_self, book_id, seconds)
+                ledger_calls[#ledger_calls + 1] = {
+                    book_id = book_id, seconds = seconds }
+            end,
+            unschedule = function() end,
+        }
+        harness.set_now(harness.get_now() + 120)
+        report.last_active_at = harness.get_now()
+        local scheduled_after_start = #harness.scheduled
+        local outcome = report:_run_pipeline("B1", {
+            allow_renewal = false, position = nil, elapsed_seconds = 60 })
+        report:_apply_outcome(outcome)
+        assert.equals("blocked", report.state)
+        assert.equals("server_code_-2003", report.stop_reason)
+        assert.equals("B1", report.blocked_book_id)
+        assert.equals(-2003, report.blocked_code)
+        assert.is_nil(report.task)
+        -- the stopped loop schedules no further ticks: the only new entry is
+        -- stop()'s coalesced watermark-flush timer (30s), no tick reschedule
+        assert.equals(scheduled_after_start + 1, #harness.scheduled)
+        assert.is_nil(report.next_tick_expected)
+        -- the unsent session seconds are still booked locally by stop()
+        assert.equals(1, #ledger_calls)
+        assert.equals("B1", ledger_calls[1].book_id)
+        assert.equals(120, ledger_calls[1].seconds)
+    end)
+
+    it("refuses the blocked book in start() and recovers on book change", function()
+        local report, harness = new_report()
+        report.state = "blocked"
+        report.blocked_book_id = "B1"
+        report.blocked_code = -2003
+        assert.is_false(report:start("spec"))
+        assert.is_nil(report.task)
+        assert.equals(-2003, report.blocked_code) -- latch kept
+        -- opening a different book clears the latch and starts normally
+        harness.config.book_id = "B2"
+        assert.is_true(report:start("spec"))
+        assert.is_nil(report.blocked_book_id)
+        assert.is_nil(report.blocked_code)
+        report:stop("spec")
+    end)
+
+    it("surfaces the blocked code via status()", function()
+        local report = new_report()
+        assert.is_nil(report:status().blocked_code)
+        report.blocked_code = -2040
+        assert.equals(-2040, report:status().blocked_code)
+    end)
+end)
