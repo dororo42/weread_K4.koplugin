@@ -145,6 +145,10 @@ function M:showReportStatus()
         -- P2-F: paused by the failure-streak breaker; say so explicitly.
         msg = _("Reporting paused after repeated failures; it resumes on network recovery or re-login.") .. "\n"
             .. msg
+    elseif (report_status.uncertain_count or 0) > 0 then
+        -- The last send's outcome is unknown (no confirmation arrived);
+        -- the window is dropped after a second unconfirmed attempt.
+        msg = _("Last report not confirmed; it will not be replayed.") .. "\n" .. msg
     end
     if err ~= "" then
         msg = msg .. "\n" .. T(_("Last error: %1"), err)

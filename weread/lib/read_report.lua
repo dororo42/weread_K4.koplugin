@@ -62,6 +62,13 @@ local FAILURE_STREAK_PAUSE_KINDS = {
 -- condition (event callback already handled; re-login) is noticed promptly
 -- without sending anything.
 local FAILURE_STREAK_RECHECK_SECONDS = 300
+-- A transport failure on the report write leaves the window unconfirmed
+-- (the server may have accepted it even though no response arrived). The
+-- window is replayed at most once; after this many consecutive unconfirmed
+-- sends of the same window, the watermark advances past it WITHOUT booking
+-- the seconds locally — the next tick continues with the following slice
+-- and nothing is ever double-counted.
+local UNCERTAIN_WINDOW_LIMIT = 2
 -- P2 (2026-08-26): tick cost instrumentation. time.now() (ms) so on-device
 -- logs can quantify UI-loop freezes per tick (failed ticks and slow ticks).
 local ok_time, time = pcall(require, "ui/time")
@@ -322,6 +329,9 @@ function ReadReport:new(options)
         time_only_rejected = false,
         -- Position carried by the last accepted report (see time_only).
         last_accepted_position = nil,
+        -- Unconfirmed (transport-failed) window tracking — see
+        -- UNCERTAIN_WINDOW_LIMIT and _apply_outcome.
+        _uncertain_window = nil,
         waiting_count = 0,
         started_at = nil,
         -- Watermark of reading time already accepted by the server. Reading
@@ -443,6 +453,9 @@ function ReadReport:status()
         session_expired = self.session_expired == true,
         -- P2-F: circuit-breaker state for the status UI.
         failure_streak_paused = self.failure_streak_paused == true,
+        -- Unconfirmed (transport-failed) window tracking for the status UI.
+        uncertain_count = self._uncertain_window ~= nil
+            and self._uncertain_window.count or 0,
         stop_reason = self.stop_reason,
         target_book_id = self.current_book_id,
         target_book_title = self.current_book_title,
@@ -1249,6 +1262,9 @@ function ReadReport:_apply_outcome(outcome)
         self.last_renewal_status = outcome.renewal_status
     end
     if outcome.accepted then
+        -- An accepted report confirms the in-flight window; the uncertain
+        -- tracking starts fresh.
+        self._uncertain_window = nil
         -- Advance the watermark by the amount the server just accepted. The
         -- remaining (now - watermark) backlog is drained by the next ticks.
         -- _persist_watermark() recomputes pending_backlog = max(0,
@@ -1273,6 +1289,38 @@ function ReadReport:_apply_outcome(outcome)
         end
         self:_record_success({ synckey = outcome.has_synckey and true or nil })
         return true
+    end
+    -- Uncertain-window handling (write-request discipline): only
+    -- transport-kind failures have unknowable dispatch state — the request
+    -- may have committed even though no confirmation arrived. Definite
+    -- outcomes (server/auth/context/renewal/budget/job rejections) reset
+    -- the tracking: their window provably never landed and stays
+    -- replayable.
+    if outcome.error_kind == "transport" and outcome.reported_seconds ~= nil
+        and self.watermark ~= nil then
+        local window = self._uncertain_window
+        if window and window.base == self.watermark
+            and window.seconds == outcome.reported_seconds then
+            window.count = window.count + 1
+        else
+            window = {
+                base = self.watermark,
+                seconds = outcome.reported_seconds,
+                count = 1,
+            }
+        end
+        self._uncertain_window = window
+        if window.count >= UNCERTAIN_WINDOW_LIMIT then
+            self.watermark = self.watermark + outcome.reported_seconds
+            self:_persist_watermark()
+            self._uncertain_window = nil
+            log("warn",
+                "read report window unconfirmed twice, dropping it without ledger:",
+                "base=", tostring(window.base),
+                "seconds=", tostring(window.seconds))
+        end
+    else
+        self._uncertain_window = nil
     end
     self:_set_error(outcome.error or "unknown report failure",
         outcome.error_kind or "error",

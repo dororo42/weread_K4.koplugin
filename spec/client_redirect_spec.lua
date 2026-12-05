@@ -14,10 +14,10 @@
 -- prefetch_guard_spec.lua pattern (preload + package.loaded, restore
 -- pre-existing entries at teardown).
 local __SPEC_STUB_NAMES = {
-    "ltn12", "socketutil", "socket", "socket.http",
+    "ltn12", "socketutil", "socket", "socket.http", "json",
     "ffi/util", "weread.lib.i18n", "weread.lib.logger",
     "weread.lib.ipv4_dns", "weread.lib.cookie", "weread.lib.protocol",
-    "weread.lib.plugin_util", "weread.lib.client",
+    "weread.lib.plugin_util", "weread.lib.pacing", "weread.lib.client",
 }
 local __PREEXISTING = {}
 for _, name in ipairs(__SPEC_STUB_NAMES) do
@@ -63,6 +63,22 @@ preload_stub("socketutil", function()
 end)
 preload_stub("socket", function()
     return { sleep = function() end }
+end)
+preload_stub("json", function()
+    -- Only encode is exercised by the POST paths below.
+    return { encode = function(_data) return "{}" end }
+end)
+-- Passive pacing stub: the redirect/retry scenarios assert exact request
+-- hop counts, so no spacing sleeps or cooldown defers may intervene; the
+-- pacing module itself has its own spec.
+preload_stub("weread.lib.pacing", function()
+    return {
+        enabled = false,
+        reserve_for_url = function() return nil, nil end,
+        penalize_url = function() end,
+        note_success_url = function() end,
+        is_rate_limited = function() return false end,
+    }
 end)
 -- The http.request stub is replaced per test; each captured req_opts is
 -- recorded in this table for assertions.
@@ -328,6 +344,34 @@ describe("Client:request transient retry (F-23)", function()
             { url = "https://weread.qq.com/a", method = "GET" })
         assert.is_falsy(ok)
         assert.is_not_nil(tostring(err):find("timeout", 1, true))
+        assert.equals(1, #http_requests)
+    end)
+end)
+
+-- E (write-request discipline): transport retries are for read-shaped
+-- requests only — a lost response on a write may mean the server already
+-- committed the mutation, so callers carrying writes pass
+-- transport_retries = 0 and handle the uncertain outcome themselves.
+describe("Client:request write retry discipline (E)", function()
+    teardown(__CLEAR)
+    before_each(reinstall_stubs)
+
+    it("does not transport-retry when transport_retries = 0", function()
+        script_responses({ { error = "closed" } })
+        local client = new_client()
+        local ok = pcall(client.request, client, {
+            url = "https://weread.qq.com/web/a", method = "GET",
+            transport_retries = 0,
+        })
+        assert.is_falsy(ok)
+        assert.equals(1, #http_requests)
+    end)
+
+    it("report_read never transport-retries the report write", function()
+        script_responses({ { error = "closed" } })
+        local client = new_client()
+        local ok = pcall(client.report_read, client, { appId = "wb" }, nil)
+        assert.is_falsy(ok)
         assert.equals(1, #http_requests)
     end)
 end)

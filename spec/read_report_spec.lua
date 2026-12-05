@@ -476,3 +476,111 @@ describe("ReadReport relogin restore edge (2026-11-10 footer-stuck fix)", functi
         assert.equals(0, restored)
     end)
 end)
+
+-- E (write-request discipline): a transport failure on the report write
+-- leaves the window unconfirmed — the server may have accepted it. One
+-- replay is allowed; after two consecutive unconfirmed sends of the same
+-- window the watermark advances WITHOUT booking the seconds locally, and
+-- definite outcomes reset the tracking.
+describe("ReadReport uncertain windows (E)", function()
+    local function new_uncertain_report()
+        local report, harness = new_report()
+        local booked = {}
+        report.ledger = {
+            add = function(_self, book_id, seconds)
+                booked[#booked + 1] = { book_id = book_id, seconds = seconds }
+            end,
+        }
+        report.current_book_id = "B1"
+        report.watermark = harness.get_now() - 60
+        return report, harness, booked
+    end
+
+    local function uncertain_outcome(seconds)
+        return {
+            accepted = false,
+            error_kind = "transport",
+            error = "closed",
+            reported_seconds = seconds,
+        }
+    end
+
+    it("keeps the watermark on a single unconfirmed window", function()
+        local report, harness, booked = new_uncertain_report()
+        report:_apply_outcome(uncertain_outcome(60))
+        assert.equals(harness.get_now() - 60, report.watermark)
+        assert.equals(1, report._uncertain_window.count)
+        assert.equals(60, report._uncertain_window.seconds)
+        assert.equals(0, #booked)
+        -- Failure accounting still increments (breaker/backoff stay honest).
+        assert.equals(1, report.consecutive_failures)
+    end)
+
+    it("drops the window without ledger after two unconfirmed sends", function()
+        local report, harness, booked = new_uncertain_report()
+        report:_apply_outcome(uncertain_outcome(60))
+        report:_apply_outcome(uncertain_outcome(60))
+        assert.equals(harness.get_now() - 60 + 60, report.watermark)
+        assert.is_nil(report._uncertain_window)
+        assert.equals(0, #booked)
+        assert.equals(2, report.consecutive_failures)
+    end)
+
+    it("starts a fresh window after a drop", function()
+        local report, harness = new_uncertain_report()
+        report:_apply_outcome(uncertain_outcome(60))
+        report:_apply_outcome(uncertain_outcome(60))
+        -- The dropped window is never replayed; the next slice starts clean.
+        report:_apply_outcome(uncertain_outcome(60))
+        assert.equals(1, report._uncertain_window.count)
+        assert.equals(harness.get_now() - 60 + 60, report._uncertain_window.base)
+    end)
+
+    it("resets tracking when a definite outcome arrives", function()
+        local report = new_uncertain_report()
+        report:_apply_outcome(uncertain_outcome(60))
+        report:_apply_outcome({
+            accepted = false,
+            error_kind = "server",
+            error = "rejected",
+            reported_seconds = 60,
+        })
+        assert.is_nil(report._uncertain_window)
+        -- The window was never confirmed for a server rejection; it stays
+        -- replayable, so the tracking starts over on the next uncertainty.
+        report:_apply_outcome(uncertain_outcome(60))
+        assert.equals(1, report._uncertain_window.count)
+    end)
+
+    it("resets tracking on acceptance", function()
+        local report, _, booked = new_uncertain_report()
+        report:_apply_outcome(uncertain_outcome(60))
+        report:_apply_outcome({
+            accepted = true,
+            reported_seconds = 60,
+            has_synckey = true,
+        })
+        assert.is_nil(report._uncertain_window)
+        assert.equals(1, #booked)
+        assert.equals(60, booked[1].seconds)
+    end)
+
+    it("does not match windows with a different reported slice", function()
+        local report, harness = new_uncertain_report()
+        report:_apply_outcome(uncertain_outcome(60))
+        report:_apply_outcome(uncertain_outcome(30))
+        -- Different slice = different window: no drop, fresh tracking.
+        assert.equals(harness.get_now() - 60, report.watermark)
+        assert.equals(1, report._uncertain_window.count)
+        assert.equals(30, report._uncertain_window.seconds)
+    end)
+
+    it("surfaces the unconfirmed window in status()", function()
+        local report = new_uncertain_report()
+        assert.equals(0, report:status().uncertain_count)
+        report:_apply_outcome(uncertain_outcome(60))
+        assert.equals(1, report:status().uncertain_count)
+        report:_apply_outcome(uncertain_outcome(60))
+        assert.equals(0, report:status().uncertain_count)
+    end)
+end)

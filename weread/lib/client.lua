@@ -432,7 +432,16 @@ function Client:request(opts)
     req_opts.block_timeout = block_timeout
     req_opts.total_timeout = total_timeout
     req_opts.transport_max_bytes = max_bytes
-    for attempt = 1, 2 do
+    -- Transport retries cover only read-shaped requests. A write request
+    -- must never be blindly replayed: a lost response may mean the server
+    -- already committed the mutation. Callers carrying writes pass
+    -- transport_retries = 0 and own the uncertain-outcome handling
+    -- (read_report drops an unconfirmed window by rule instead).
+    local transport_retries = tonumber(opts.transport_retries)
+    if transport_retries == nil then
+        transport_retries = 1
+    end
+    for attempt = 1, transport_retries + 1 do
         local sink_to_use = opts.sink
         if not sink_to_use then
             response = {}
@@ -1022,6 +1031,11 @@ function Client:report_read(payload, referer, opts)
         -- P0-3a (2026-08-26): optional degraded timeout from read_report
         -- (weak-network failure streak); nil falls back to the 8s default.
         timeout = opts.timeout,
+        -- The report write is never transport-retried: a lost response
+        -- leaves the interval unconfirmed, and read_report handles that
+        -- window by rule (drop after the second unconfirmed send) instead
+        -- of replaying a possibly-committed mutation.
+        transport_retries = 0,
     })
 end
 

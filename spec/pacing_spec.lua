@@ -2,6 +2,23 @@
 -- classification, per-scope spacing with additive jitter, the cooldown
 -- ladder, and the defer token contract. All time/random seams are injected;
 -- the module's own state is reset between tests.
+--
+-- The module is loaded FRESH: earlier specs (client_redirect_spec) install
+-- a passive pacing stub whose entries must not shadow the real module here.
+-- The saved package state is restored on teardown.
+local SAVED = {}
+local STUB_NAMES = { "weread.lib.pacing", "socket" }
+for _, name in ipairs(STUB_NAMES) do
+    SAVED[name] = { loaded = package.loaded[name], preload = package.preload[name] }
+    package.preload[name] = nil
+    package.loaded[name] = nil
+end
+teardown(function()
+    for _, name in ipairs(STUB_NAMES) do
+        package.preload[name] = SAVED[name] and SAVED[name].preload or nil
+        package.loaded[name] = SAVED[name] and SAVED[name].loaded or nil
+    end
+end)
 
 local Pacing = require("weread.lib.pacing")
 
