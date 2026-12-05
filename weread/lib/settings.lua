@@ -51,6 +51,12 @@ local defaults = {
         upload_on_close = true,
         ask_on_conflict = true,
     },
+    safe_mode = {
+        -- Default-on: whole-book downloads and automatic chapter prefetch
+        -- stay off until explicitly re-enabled under Settings → Safe mode.
+        -- get() serves this default for configs saved before the key existed.
+        enabled = true,
+    },
     cache = {
         download_book_images = true,
         download_mp_images = false,

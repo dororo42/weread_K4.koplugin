@@ -1160,6 +1160,14 @@ end
 -- K4 fork: underlines/thoughts removed; downloads are text-only by default.
 function M:confirmAndDownloadChapters(book, chapters, suffix, options)
     options = options or {}
+    -- Safe mode: refuse whole-book jobs before showing any dialog. Single-
+    -- chapter and multi-select downloads stay available.
+    if suffix == "full"
+        and (self.settings:get("safe_mode") or {}).enabled == true then
+        self:showTransientInfo(_(
+            "Safe mode is on: whole-book download is disabled. Download chapters individually, or turn it off under Settings → Safe mode."), 5)
+        return
+    end
     local text = options.confirmation_text
         or T(_("Download %1 selected chapter(s)?"), tostring(#chapters))
     if suffix == "full" then

@@ -409,3 +409,46 @@ describe("Credential file migration and routing (N-3)", function()
         assert.equals("/mnt/us/books", settings:get("download_dir"))
     end)
 end)
+
+describe("Safe mode defaults", function()
+    it("defaults to enabled on fresh installs", function()
+        local settings = fresh_settings()
+        local safe_mode = settings:get("safe_mode")
+        assert.equals(true, safe_mode.enabled)
+    end)
+
+    it("serves the default for configs saved before the key existed", function()
+        local settings = fresh_settings({
+            cache = { download_book_images = true },
+        })
+        assert.equals(true, settings:get("safe_mode").enabled)
+    end)
+
+    it("respects an explicitly saved false", function()
+        local settings = fresh_settings({
+            safe_mode = { enabled = false },
+        })
+        assert.equals(false, settings:get("safe_mode").enabled)
+    end)
+
+    it("falls back to the default table on corrupted scalar values", function()
+        local settings = fresh_settings({
+            safe_mode = true,
+        })
+        local safe_mode = settings:get("safe_mode")
+        assert.equals("table", type(safe_mode))
+        assert.equals(true, safe_mode.enabled)
+    end)
+
+    it("persists a toggle through set + flush", function()
+        local settings = fresh_settings()
+        local safe_mode = settings:get("safe_mode")
+        safe_mode.enabled = false
+        settings:set("safe_mode", safe_mode)
+        settings:flush()
+        local reopened = fresh_settings({
+            safe_mode = { enabled = false },
+        })
+        assert.equals(false, reopened:get("safe_mode").enabled)
+    end)
+end)

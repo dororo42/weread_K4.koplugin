@@ -279,6 +279,35 @@ end
 function M:getSettingsMenuItems()
     local items = {
         {
+            text = _("Safe mode"),
+            keep_menu_open = true,
+            check_callback_updates_menu = true,
+            checked_func = function()
+                return (self.settings:get("safe_mode") or {}).enabled == true
+            end,
+            callback = self:safeCallback(_("Safe mode"), function(touchmenu_instance)
+                local safe_mode = self.settings:get("safe_mode") or {}
+                if safe_mode.enabled == true then
+                    safe_mode.enabled = false
+                else
+                    safe_mode.enabled = true
+                end
+                self.settings:set("safe_mode", safe_mode)
+                self.settings:flush()
+                if touchmenu_instance then
+                    touchmenu_instance:updateItems()
+                end
+                if safe_mode.enabled then
+                    self.downloader:cancelPrefetch("safe_mode")
+                    self:showTransientInfo(_(
+                        "Safe mode enabled: whole-book download and automatic chapter prefetch are now disabled. Single-chapter downloads still work."), 4)
+                else
+                    self:showTransientInfo(_(
+                        "Safe mode disabled: whole-book download and chapter prefetch follow their own settings again. Bulk chapter requests may be rate-limited by the server."), 4)
+                end
+            end),
+        },
+        {
             text = _("Cache management"),
             sub_item_table_func = function()
                 return {
@@ -463,13 +492,23 @@ function M:getSettingsMenuItems()
                                     keep_menu_open = true,
                                     check_callback_updates_menu = true,
                                     checked_func = function()
+                                        -- Effective value: safe mode keeps
+                                        -- the stored toggle off without
+                                        -- overwriting it.
                                         return self.settings:get("cache").auto_prefetch_next_chapter
                                             == true
+                                            and (self.settings:get("safe_mode") or {}).enabled ~= true
                                     end,
                                     callback = self:safeCallback(
                                         _("Automatically prefetch next chapter"),
                                         function(touchmenu_instance)
                                             local cache = self.settings:get("cache")
+                                            if cache.auto_prefetch_next_chapter ~= true
+                                                and (self.settings:get("safe_mode") or {}).enabled == true then
+                                                self:showTransientInfo(_(
+                                                    "Safe mode is on: automatic chapter prefetch stays disabled. Turn it off under Settings → Safe mode first."), 4)
+                                                return
+                                            end
                                             local function apply(enabled)
                                                 cache.auto_prefetch_next_chapter = enabled
                                                 self.settings:set("cache", cache)

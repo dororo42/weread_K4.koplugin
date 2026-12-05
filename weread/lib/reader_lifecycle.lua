@@ -282,7 +282,9 @@ end
 
 function M:maybePrefetchNextChapter(book_id)
     local cache = self.settings:get("cache")
-    if cache.auto_prefetch_next_chapter ~= true or not book_id then
+    if cache.auto_prefetch_next_chapter ~= true
+        or (self.settings:get("safe_mode") or {}).enabled == true
+        or not book_id then
         self.downloader:cancelPrefetch("prefetch_not_applicable")
         return false
     end
