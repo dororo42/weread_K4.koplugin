@@ -1503,7 +1503,21 @@ function Content.fetch_chapter_shard(client, _settings, book, chapter, endpoint,
         timeout = opts and opts.timeout,
     })
     if not code or code < 200 or code >= 300 then
-        error(endpoint .. " failed: HTTP " .. tostring(code or "unknown"))
+        -- Surface the server's error code (when the rejection body carries
+        -- one) with the shared "error_code=" token so callers can tell a
+        -- per-book rejection from plain network noise (weread.lib.error_codes).
+        local body_code
+        if type(text) == "string" and #text <= 65536 then
+            local ok_body, data = pcall(client.json_decode, client, text)
+            if ok_body and type(data) == "table" then
+                body_code = data.errCode or data.errcode or data.code
+            end
+        end
+        local message = endpoint .. " failed: HTTP " .. tostring(code or "unknown")
+        if body_code ~= nil then
+            message = message .. ", error_code=" .. tostring(body_code)
+        end
+        error(message)
     end
     if text == "{}" then
         error(endpoint .. " returned empty object")

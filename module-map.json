@@ -58,6 +58,11 @@
         "spec/prefetch_guard_spec.lua"
       ]
     },
+    "weread/lib/error_codes.lua": {
+      "specs": [
+        "spec/error_codes_spec.lua"
+      ]
+    },
     "weread/lib/standby_guard.lua": {
       "specs": [
         "spec/standby_guard_spec.lua"
