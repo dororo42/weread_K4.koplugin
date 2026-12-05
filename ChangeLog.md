@@ -3,6 +3,29 @@
 本文件记录微信读书 KOReader 插件（K4 分支）各版本的重要变更，条目采用中英双语，聚焦用户可见的功能与 Bug 修复。
 All notable changes are documented here in both Chinese and English, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v9.15] - 2026-12-05
+
+### Added / 新增
+
+- 安全模式（设置子菜单，默认开启）：一键停用整本 EPUB 下载与章节自动预下载，单章下载不受影响；关闭后各下载设置恢复自身行为。
+  New Safe mode toggle (Settings, on by default) disables whole-book EPUB download and automatic chapter prefetch; single-chapter downloads are unaffected, and turning it off restores each download setting's own behaviour.
+
+- 请求节流（设置子菜单，默认开启）：同类请求之间保持小间隔并附毫秒级抖动；服务端明确推回的作用域自动冷却，并按 15/30/60/90 秒阶梯退避，成功后解除。
+  New Request pacing toggle (Settings, on by default): same-kind requests keep a small jittered gap, and a scope the server pushes back on cools down with a 15/30/60/90-second backoff ladder that clears on success.
+
+### Changed / 变更
+
+- 阅读时间上报节奏调整为 60 秒基数加 0-1 秒随机抖动，单次上报窗口上限 60 秒（整数秒）；阅读位置不变时改发不含位置的心跳报文，服务端拒绝该报文后自动回退完整报文（登录态类拒绝不受影响）。
+  Reading-time reports now fire on a 60-second base cadence with 0-1 s of additive jitter and a 60-second single-report window (integer seconds); an unchanged position sends a position-less heartbeat, with automatic fallback to the full payload when the server refuses it (login-shaped rejections keep heartbeats).
+
+- 上报等写请求不再做传输层盲目重试：传输层失败视为「未确认」窗口，最多补发一次，同一窗口连续两次未确认则放弃（不重复记账、不重放），明确结果（成功/拒绝/续期等）重置追踪。上报状态页会提示未确认状态。
+  Report writes are no longer blindly retried at the transport level: a transport failure marks the window unconfirmed, replayed at most once, and dropped without double-booking after two unconfirmed attempts; definite outcomes (accepted / rejected / renewed) reset the tracking. The report status page surfaces the unconfirmed state.
+
+### Fixed / 修复
+
+- 服务端按书致命错误码（-2003/-2008/-2030/-2040）现在会立即终止该书的下载任务与上报循环，并在状态页显示拒绝码；坏书不再拖住队列，换书后自动恢复。
+  Per-book fatal server codes (-2003/-2008/-2030/-2040) now terminate that book's download job and report loop immediately and surface the code on the status page, so one rejected book no longer stalls the queue; opening another book recovers automatically.
+
 ## [v9.14] - 2026-12-02
 
 ### Fixed / 修复
