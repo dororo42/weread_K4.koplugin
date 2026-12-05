@@ -40,6 +40,9 @@ The following supersedes the heartbeat default and unconfirmed-window handling d
 - 补充复核：零时长不发送；离线或熔断恢复重新计时，成功窗口不保留超额积压，异常结果也直接丢弃。续期仅用于后续窗口，不再重发当前窗口；HTTP 业务拒绝与传输故障分别处理，进入阅读时被拒绝则停止后续发送。心跳位置快照按书隔离，进度上传始终携带位置。
   Review follow-up: zero-duration ticks send nothing, offline/breaker recovery starts a new window, and neither capped overflow nor unknown outcomes are retained. Renewal only prepares future windows without resending the current one. HTTP business rejections are distinguished from transport failures, and rejected enter requests stop further sends. Heartbeat positions are book-scoped and progress uploads always include position.
 
+- 加固：单次认证失败（-2012 / 续期过期）不再立即显示「需重新登录」；只有连续两次认证类失败才 latch 提示，期间失败窗口仍按既有策略丢弃，成功或非认证失败会重置确认计数。续期拒绝日志现在区分「没有 Set-Cookie」与「短 skey（含字符数）」，便于真机分辨瞬时抖动与真实会话失效。
+  Hardening: a single auth-shaped failure (-2012 / expired renewal) no longer shows the "re-login required" hint immediately; the hint is latched only after two consecutive auth-shaped failures, while failed windows are still discarded, and a success or non-auth failure resets the confirmation streak. Renewal rejection logs now distinguish "no Set-Cookie header" from a short `wr_skey` (including its length), so device logs can tell a transient glitch from a truly dead session.
+
 ## [v9.14] - 2026-12-02
 
 ### Fixed / 修复

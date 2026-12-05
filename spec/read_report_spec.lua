@@ -184,8 +184,11 @@ describe("ReadReport session-expiry surfacing (P1-C)", function()
     it("treats renewal_expired and authentication as session-shaped", function()
         local report = new_report()
         report:_set_error("renewal rejected", "renewal_expired", "x:")
+        report:_set_error("renewal rejected", "renewal_expired", "x:")
         assert.is_true(report.session_expired)
         report.session_expired = false
+        report.auth_strikes = 0
+        report:_set_error("cookie not configured", "authentication", "x:")
         report:_set_error("cookie not configured", "authentication", "x:")
         assert.is_true(report.session_expired)
     end)
@@ -197,9 +200,39 @@ describe("ReadReport session-expiry surfacing (P1-C)", function()
         assert.is_false(report:status().session_expired)
     end)
 
+    -- 2026-12-05 hardening: a single -2012 can be transient (the K4 fired
+    -- twice, then succeeded ~1 minute later with no re-login). Do not show
+    -- the "re-login required" footer hint until a SECOND consecutive
+    -- auth-shaped failure confirms it. The failed window is still discarded.
+    it("waits for a second consecutive auth failure before latching", function()
+        local report = new_report()
+        local fired = 0
+        report.on_session_expired = function() fired = fired + 1 end
+        report:_set_error("errCode=-2012 (登录超时)", "auth", "x:")
+        assert.is_false(report.session_expired, "first failure must not latch")
+        assert.equals(0, fired)
+        assert.equals(1, report.auth_strikes or 0)
+        report:_set_error("errCode=-2012 (登录超时)", "renewal_expired", "x:")
+        assert.is_true(report.session_expired, "second consecutive failure latches")
+        assert.equals(1, fired)
+    end)
+
+    it("resets the auth confirmation streak on success or a non-auth failure", function()
+        local report = new_report()
+        report:_set_error("errCode=-2012", "auth", "x:")
+        assert.equals(1, report.auth_strikes or 0)
+        report:_record_success({ synckey = true })
+        assert.equals(0, report.auth_strikes or 0)
+        report:_set_error("errCode=-2012", "auth", "x:")
+        report:_set_error("closed", "transport", "x:")
+        assert.equals(0, report.auth_strikes or 0)
+        assert.is_false(report.session_expired)
+    end)
+
     it("clears session_expired on an accepted report", function()
         local report = new_report()
         report:_set_error("errCode=-2012", "auth", "x:")
+        report:_set_error("errCode=-2012", "renewal_expired", "x:")
         assert.is_true(report.session_expired)
         report:_record_success({ synckey = true })
         assert.is_false(report.session_expired)
@@ -222,6 +255,7 @@ describe("ReadReport session-restore callback (P1-C §六·3)", function()
         local fired = 0
         report.on_session_restored = function() fired = fired + 1 end
         report:_set_error("errCode=-2012", "auth", "x:")
+        report:_set_error("errCode=-2012", "renewal_expired", "x:")
         assert.is_true(report.session_expired)
         report:_record_success({ synckey = true })
         assert.equals(1, fired)
@@ -241,6 +275,7 @@ describe("ReadReport session-restore callback (P1-C §六·3)", function()
         local fired = 0
         report.on_session_restored = function() fired = fired + 1 end
         report:_set_error("errCode=-2012", "auth", "x:")
+        report:_set_error("errCode=-2012", "renewal_expired", "x:")
         report:_record_success({ synckey = true })
         report:_record_success({ synckey = true })
         assert.equals(1, fired)
@@ -343,9 +378,10 @@ describe("ReadReport auth pause survives network recovery (F-06)", function()
     it("keeps an auth pause on network_connected, clears on relogin", function()
         local report = make_report()
         report:_set_error("errCode=-2012 登录超时", "auth", "test:")
+        report:_set_error("errCode=-2012 登录超时", "auth", "test:")
         assert.is_true(report.session_expired)
         report:reset_failure_streak("network_connected")
-        assert.equals(1, report.consecutive_failures) -- kept
+        assert.equals(2, report.consecutive_failures) -- kept
         assert.is_true(report.session_expired)
         report:reset_failure_streak("relogin")
         assert.equals(0, report.consecutive_failures)
@@ -372,6 +408,7 @@ describe("ReadReport relogin restore edge (2026-11-10 footer-stuck fix)", functi
         local restored = 0
         report.on_session_restored = function() restored = restored + 1 end
         report:_set_error("errCode=-2012", "auth", "x:")
+        report:_set_error("errCode=-2012", "renewal_expired", "x:")
         assert.is_true(report.session_expired)
         report:reset_failure_streak("relogin")
         assert.is_false(report.session_expired)

@@ -804,8 +804,17 @@ function Client:renew_cookie()
         -- fresh login instead of announcing success.
         if not skey_usable then
             outcome.status = "expired"
+            -- 2026-12-05: keep the "expired" classification (do not weaken
+            -- the guard) but record WHICH shape was seen. A genuinely dead
+            -- session returned a stub-length wr_skey on K5; a transient
+            -- auth glitch on K4 showed "no usable key" without any
+            -- Set-Cookie and then succeeded ~1 minute later with no
+            -- re-login. The distinction is diagnostic only.
+            local detail = skey_value == nil
+                and "no Set-Cookie header"
+                or ("stub-length wr_skey (" .. tostring(#skey_value) .. " chars)")
             error("Cookie renewal rejected (expired): renewal returned succ=1 "
-                .. "without a usable session key")
+                .. "with " .. detail .. " (no usable session key)")
         end
         outcome.status = "replaced"
     else

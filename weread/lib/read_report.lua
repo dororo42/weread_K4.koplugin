@@ -265,6 +265,9 @@ function ReadReport:new(options)
         -- state, surfaced via status()/Report status and a one-shot host
         -- callback instead of silent retries.
         session_expired = false,
+        -- 2026-12-05: consecutive auth-shaped failure count; two are
+        -- required before the UI latch (single -2012 can be transient).
+        auth_strikes = 0,
         -- Heartbeat discipline: while the live position matches the last
         -- accepted report, ticks send a position-less heartbeat (time_only)
         -- — but only when the host enables it (read_report.time_only_enabled,
@@ -416,17 +419,26 @@ function ReadReport:_set_error(err, kind, prefix)
         log("warn", prefix or "read report error:", message)
         self.logged_error = dedup_key
     end
-    -- P1-C: latch the "needs login" state on session-shaped failures so the
-    -- UI can say "re-login required" instead of "error"; cleared by any
-    -- accepted report (or a fresh login via reset_failure_streak).
-    if kind == "auth" or kind == "renewal_expired" or kind == "authentication" then
-        if not self.session_expired then
+    -- P1-C + 2026-12-05 hardening: latch the "needs login" state only after
+    -- TWO consecutive auth-shaped failures. One -2012 can be transient —
+    -- the K4 at 17:59 fired twice, then succeeded ~1 min later with NO
+    -- re-login; the old immediate latch showed a false "re-login required"
+    -- hint. The failed window is still discarded, and real dead sessions
+    -- still latch on the second consecutive tick (~60 s later). A success
+    -- or any non-auth failure clears the confirmation streak.
+    local auth_shaped = kind == "auth" or kind == "renewal_expired"
+        or kind == "authentication"
+    if auth_shaped then
+        self.auth_strikes = (self.auth_strikes or 0) + 1
+        if self.auth_strikes >= 2 and not self.session_expired then
             self.session_expired = true
             self.session_expired_at = self.now()
             if type(self.on_session_expired) == "function" then
                 pcall(self.on_session_expired)
             end
         end
+    else
+        self.auth_strikes = 0
     end
     -- P2-F: trip the circuit breaker once the failure streak is long enough.
     if FAILURE_STREAK_PAUSE_KINDS[kind]
@@ -490,6 +502,7 @@ function ReadReport:reset_failure_streak(reason)
     end
     self.consecutive_failures = 0
     self.failure_streak_paused = false
+    self.auth_strikes = 0
 end
 
 function ReadReport:_record_success(result)
@@ -501,6 +514,7 @@ function ReadReport:_record_success(result)
     self.logged_error = nil
     self.last_skip = nil
     self.consecutive_failures = 0
+    self.auth_strikes = 0
     -- P2-F/P1-C: an accepted report proves session and link are healthy.
     self.failure_streak_paused = false
     local was_session_expired = self.session_expired == true
@@ -587,6 +601,7 @@ function ReadReport:start(reason)
     -- stale ramp from a previous session into the first ticks (e.g. a weak
     -- network that recovered overnight would otherwise still wait 300s).
     self.consecutive_failures = 0
+    self.auth_strikes = 0
     -- P2-F: a fresh session re-arms the circuit breaker (a user re-start is
     -- an explicit "try again" gesture).
     self.failure_streak_paused = false
