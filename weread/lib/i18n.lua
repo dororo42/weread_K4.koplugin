@@ -52,6 +52,7 @@ local zh = {
     ["Account management"] = "账号管理",
     ["Account status"] = "账号状态",
     ["Clear account data"] = "清除账号数据",
+    ["Third-party WeRead plugins may risk account suspension. Use the official app or Kindle browser web reader if you need a supported path."] = "第三方微信读书插件存在账号风险，平台曾对违规使用采取封号。若需严格合规，请使用官方 App 或 Kindle 浏览器访问微信读书网页版。",
     ["QR login"] = "扫码登录",
     ["Getting login QR code..."] = "正在获取登录二维码……",
     ["QR login cancelled."] = "扫码登录已取消。",

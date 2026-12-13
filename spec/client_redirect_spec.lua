@@ -501,3 +501,84 @@ describe("Client:get_binary bounded download + per-hop validation (N-1)", functi
         assert.is_nil(http_requests[1].max_bytes)
     end)
 end)
+
+-- BUG-16 / BUG-17 (2026-12-13): write requests are not blindly retried and
+-- transport logs never carry URL query values.
+describe("Client write discipline and URL redaction (BUG-16/17)", function()
+    reinstall_stubs()
+    local saved_logger_err
+    before_each(function()
+        saved_logger_err = require("weread.lib.logger").err
+    end)
+    teardown(function()
+        require("weread.lib.logger").err = saved_logger_err
+        __CLEAR()
+    end)
+
+    local function new_client_with_transport(transport)
+        local settings = {
+            get = function() return {} end, set = function() end, flush = function() end,
+            is_cookie_configured = function() return false end,
+            is_api_configured = function() return false end,
+        }
+        local client = Client:new(settings)
+        client.json_decode = function() return {} end
+        package.loaded["socket.http"].request = transport
+        return client
+    end
+
+    it("does not retry a POST transport failure by default", function()
+        local calls = 0
+        local client = new_client_with_transport(function()
+            calls = calls + 1
+            error("closed", 0)
+        end)
+        local ok = pcall(client.post_json, client,
+            "https://weread.qq.com/web/login/renewal", {})
+        assert.is_false(ok)
+        assert.equals(1, calls)
+    end)
+
+    it("keeps one retry for GET by default", function()
+        local calls = 0
+        local client = new_client_with_transport(function()
+            calls = calls + 1
+            if calls == 1 then error("closed", 0) end
+            return "{}", 200, {}, "OK"
+        end)
+        local ok = pcall(client.get_text, client, "https://weread.qq.com/web/book/read")
+        assert.is_true(ok)
+        assert.equals(2, calls)
+    end)
+
+    it("redacts uid/otp query values from logger output", function()
+        local messages = {}
+        local logger = require("weread.lib.logger")
+        logger.err = function(...)
+            local parts = {}
+            for i = 1, select("#", ...) do parts[#parts + 1] = tostring(select(i, ...)) end
+            messages[#messages + 1] = table.concat(parts, " ")
+        end
+        local client = new_client_with_transport(function() error("closed", 0) end)
+        pcall(client.get_text, client,
+            "https://weread.qq.com/api/auth/getLoginInfo?uid=SECRET-UID&otp=1234")
+        local blob = table.concat(messages, "\n")
+        assert.is_nil(blob:find("SECRET%-UID", 1, true))
+        assert.is_nil(blob:find("otp=1234", 1, true))
+        assert.is_not_nil(blob:find("getLoginInfo", 1, true))
+    end)
+end)
+
+-- ENG-01 (2026-12-13): endpoint-scaled text ceilings, not one global guess.
+describe("Client endpoint text budgets (ENG-01)", function()
+    it("uses smaller ceilings for login and report responses", function()
+        assert.equals(1024 * 1024,
+            Client.text_limit_for_url("https://weread.qq.com/api/auth/getLoginInfo?uid=x"))
+        assert.equals(2 * 1024 * 1024,
+            Client.text_limit_for_url("https://weread.qq.com/web/book/read"))
+        assert.equals(8 * 1024 * 1024,
+            Client.text_limit_for_url("https://weread.qq.com/web/reader/B1/chapter"))
+        assert.equals(4 * 1024 * 1024,
+            Client.text_limit_for_url("https://example.com/unknown"))
+    end)
+end)

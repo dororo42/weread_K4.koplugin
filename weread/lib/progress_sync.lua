@@ -1,4 +1,5 @@
 local PositionMapper = require("weread.lib.position_mapper")
+local GlobalState = require("weread.lib.global_state")
 
 local logger = require("weread.lib.logger").scoped("ProgressSync")
 
@@ -28,6 +29,11 @@ local REOPEN_CONTINUITY_SECONDS = 30
 -- crash loses at most one interval of progress state; long enough to avoid a
 -- flash write per progress update.
 local FLUSH_INTERVAL_SECONDS = 30
+-- BUG-01 release gate: one in-flight snapshot upload per account+book across
+-- ALL plugin instances. close/backlog/manual callers share this owner so a
+-- delayed close callback cannot race a reopen or a manual sync.
+local UPLOAD_OWNER_KEY = "weread_progress_upload_owner"
+ProgressSync._global_state = GlobalState
 
 local function log(level, ...)
     if type(logger[level]) == "function" then
@@ -77,6 +83,10 @@ function ProgressSync:new(options)
         detect_book = options.detect_book,
         get_book = options.get_book,
         get_chapters = options.get_chapters,
+        -- BUG-09 (2026-12-13): host-injected online catalog recovery was
+        -- dropped by this constructor, making the delete-and-redownload
+        -- recovery branch unreachable in production.
+        refresh_chapters = options.refresh_chapters,
         get_file_context = options.get_file_context,
         run_online = options.run_online,
         goto_fraction = options.goto_fraction,
@@ -477,8 +487,15 @@ function ProgressSync:_auth_fingerprint()
     return table.concat(parts, ";")
 end
 
-function ProgressSync:_upload_snapshot(position, reason, show_result)
+function ProgressSync:_upload_snapshot(position, reason, show_result, options)
     if type(position) ~= "table" then return false end
+    -- BUG-01 (2026-12-13): a document-close upload is a detached snapshot.
+    -- The normal guards below protect an in-session upload from being
+    -- applied to a newer book/account; a close upload must outlive the
+    -- reader teardown that bumps generation and clears current_book_id.
+    -- It still carries the account fingerprint and writes only book-scoped
+    -- state, so a late callback cannot mark a NEW book as verified.
+    local detached = options and options.detached == true
     local upload_generation = self.generation
     -- W-2: fingerprint captured at upload start; attempt/on_complete abort
     -- when it changes (account switch mid-flight must not apply results).
@@ -493,6 +510,32 @@ function ProgressSync:_upload_snapshot(position, reason, show_result)
             pending_upload_reason = reason or "upload_busy",
         })
         return false
+    end
+    -- Process-wide single-flight: a close snapshot, the next-open backlog
+    -- retry and a manual sync for the same account+book must not overlap.
+    local upload_key = tostring(upload_auth or "") .. "|" .. book_id
+    local state = self._global_state or ProgressSync._global_state
+    local existing = state.get(UPLOAD_OWNER_KEY)
+    if type(existing) == "table" and existing.key == upload_key
+        and existing.active == true then
+        self:_persist(book_id, {
+            pending_upload_position = position,
+            pending_upload_reason = reason or "upload_busy",
+        })
+        return false
+    end
+    local upload_token = tostring(self) .. ":" .. tostring(self.now())
+        .. ":" .. tostring(math.random and math.random(1000000) or 0)
+    state.set(UPLOAD_OWNER_KEY, {
+        key = upload_key, token = upload_token, active = true,
+    })
+    local finish_upload = function()
+        self.uploading = false
+        local finish_state = self._global_state or ProgressSync._global_state
+        local owner = finish_state.get(UPLOAD_OWNER_KEY)
+        if type(owner) == "table" and owner.token == upload_token then
+            finish_state.clear(UPLOAD_OWNER_KEY)
+        end
     end
     self:_persist(book_id, {
         pending_upload_position = position,
@@ -511,20 +554,20 @@ function ProgressSync:_upload_snapshot(position, reason, show_result)
         attempts = attempts + 1
         -- Pre-check before retrying: generation/book/online may have changed
         -- during the busy wait interval (P2-B fix).
-        if upload_generation ~= self.generation
-            or tostring(self.detect_book() or "") ~= upload_book_id then
-            self.uploading = false
+        if not detached and (upload_generation ~= self.generation
+            or tostring(self.detect_book() or "") ~= upload_book_id) then
+            finish_upload()
             return
         end
         -- W-2: the account must be the one the snapshot was captured under.
         if upload_auth ~= nil
             and self:_auth_fingerprint() ~= upload_auth then
-            self.uploading = false
+            finish_upload()
             log("warn", "upload aborted: auth fingerprint changed mid-flight")
             return
         end
         if not self.is_online() then
-            self.uploading = false
+            finish_upload()
             self.state = "offline"
             return
         end
@@ -546,23 +589,28 @@ function ProgressSync:_upload_snapshot(position, reason, show_result)
             0,
             function(accepted, outcome)
                 -- on_complete callback (runs in parent after subprocess finishes)
-                if upload_generation ~= self.generation
-                    or tostring(self.detect_book() or "") ~= upload_book_id then
-                    self.uploading = false
+                if not detached and (upload_generation ~= self.generation
+                    or tostring(self.detect_book() or "") ~= upload_book_id) then
+                    finish_upload()
                     return
                 end
                 -- W-2: never apply a result that outlived its account.
                 if upload_auth ~= nil
                     and self:_auth_fingerprint() ~= upload_auth then
-                    self.uploading = false
+                    finish_upload()
                     log("warn", "upload result dropped: auth fingerprint changed mid-flight")
                     return
                 end
-                self.uploading = false
+                finish_upload()
                 if accepted then
-                    self.state = "verified"
-                    self.dirty = false
-                    self.last_uploaded_position = copy(position)
+                    -- A detached close upload writes only the OLD book's
+                    -- record. It must never mark the newly opened book
+                    -- verified or clear that book's dirty flag.
+                    if not detached then
+                        self.state = "verified"
+                        self.dirty = false
+                        self.last_uploaded_position = copy(position)
+                    end
                     self:_persist(book_id, {
                         last_local_position = position,
                         last_uploaded_position = position,
@@ -581,7 +629,9 @@ function ProgressSync:_upload_snapshot(position, reason, show_result)
                 else
                     local error_message = type(outcome) == "table"
                         and outcome.error or tostring(outcome)
-                    self.state = "error"
+                    if not detached then
+                        self.state = "error"
+                    end
                     self:_persist(book_id, {
                         last_sync_error = tostring(error_message or "upload_failed"),
                     })
@@ -596,8 +646,10 @@ function ProgressSync:_upload_snapshot(position, reason, show_result)
         )
         if not call_ok then
             -- pcall caught an error from upload_position_async
-            self.uploading = false
-            self.state = "error"
+            finish_upload()
+            if not detached then
+                self.state = "error"
+            end
             self:_persist(book_id, {
                 last_sync_error = tostring(spawned or "upload_failed"),
             })
@@ -624,17 +676,21 @@ function ProgressSync:_upload_snapshot(position, reason, show_result)
             -- backlog retry picks it up. Do not leave the state machine in
             -- "uploading".
             log("warn", "upload busy beyond retry limit:", "book=", book_id)
-            self.uploading = false
-            self.state = "error"
+            finish_upload()
+            if not detached then
+                self.state = "error"
+            end
             return
         end
         -- Inline fallback: upload_position_async already called on_complete
-        self.uploading = false
+        finish_upload()
     end
     local started = self.run_online("progress_upload", attempt)
     if not started then
-        self.uploading = false
-        self.state = "offline"
+        finish_upload()
+        if not detached then
+            self.state = "offline"
+        end
     end
     return started == true
 end
@@ -825,7 +881,12 @@ function ProgressSync:_pull(options)
             and self.refresh_chapters
             and self.is_online() then
             self._catalog_retrying = true
-            local book = context and self.get_book(context.book_id)
+            -- BUG-09: capture_local()'s third return is not a reliable
+            -- context on the failure path. Resolve the book from the active
+            -- document id instead of depending on an optional return value.
+            local recovery_id = tostring((context and context.book_id)
+                or self.current_book_id or self.detect_book() or "")
+            local book = recovery_id ~= "" and self.get_book(recovery_id) or nil
             if book then
                 local ok, refresh_err = pcall(function()
                     self.refresh_chapters(book, function(chapters)
@@ -1112,7 +1173,7 @@ function ProgressSync:on_close_document()
             self.dirty = true
         end
         if self.dirty then
-            self:_upload_snapshot(position, "document_close", false)
+            self:_upload_snapshot(position, "document_close", false, { detached = true })
         end
     end
     -- W-1: remember what closed and when, so on_reader_ready can grant a
@@ -1192,12 +1253,17 @@ function ProgressSync:position_for_report(book_id)
         or is_mp_book(book_id) then
         return nil, nil, false
     end
-    if not self.verified then
-        return nil, "progress_unverified", true
-    end
     local position, reason = self:capture_local()
     if not position then
         return nil, reason or "position_unavailable", true
+    end
+    -- BUG-10 (2026-12-13): a 30-second same-book reopen intentionally skips
+    -- the remote pull and stays "unverified" to prevent a stale server
+    -- position from jumping the reader. That is a REMOTE-trust decision;
+    -- the freshly captured LOCAL position is still safe for reading-time
+    -- reporting. Returning nil here made ~11 default 60s windows go unreported.
+    if not self.verified then
+        return position, "progress_unverified", true
     end
     if self.local_position
         and not PositionMapper.same_position(position, self.local_position) then

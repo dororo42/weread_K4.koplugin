@@ -48,6 +48,37 @@ local DEFAULT_TIMEOUT_SECONDS = 8
 -- check — on K4's 256MB the body is already in memory by then. Generous for
 -- real artwork; callers with tighter needs pass their own max_bytes.
 local MAX_BINARY_BYTES = 8 * 1024 * 1024
+-- ENG-01 (2026-12-13): control/text responses also need a bounded mid-body
+-- sink. Chapters/archives may opt into a larger explicit max_bytes; ordinary
+-- JSON/HTML must never grow an unbounded Lua string on a bad endpoint.
+local MAX_TEXT_BYTES = 4 * 1024 * 1024
+-- ENG-01 release gate: control-plane responses get endpoint-scale budgets.
+-- These are bounded ceilings, NOT recommended allocations on K4.
+local TEXT_LIMITS = {
+    login = 1 * 1024 * 1024,
+    report = 2 * 1024 * 1024,
+    content = 8 * 1024 * 1024,
+    mp = 8 * 1024 * 1024,
+}
+local function text_limit_for(url)
+    local text = tostring(url or "")
+    local path = text:match("^https?://[^/]+(/[^%?#]*)") or ""
+    if path:find("/web/login/", 1, true) == 1
+        or path:find("/api/auth/", 1, true) == 1 then
+        return TEXT_LIMITS.login
+    end
+    if path == "/web/book/read" or path == "/web/book/getProgress" then
+        return TEXT_LIMITS.report
+    end
+    if path:find("/web/book/", 1, true) == 1
+        or path:find("/web/reader/", 1, true) == 1 then
+        return TEXT_LIMITS.content
+    end
+    if path:find("/web/mp/", 1, true) == 1 then
+        return TEXT_LIMITS.mp
+    end
+    return MAX_TEXT_BYTES
+end
 local Client = {}
 Client.__index = Client
 
@@ -439,7 +470,13 @@ function Client:request(opts)
     -- (read_report drops an unconfirmed window by rule instead).
     local transport_retries = tonumber(opts.transport_retries)
     if transport_retries == nil then
-        transport_retries = 1
+        -- BUG-16 (2026-12-13): safe default. Only idempotent/read-shaped
+        -- requests get one blind transport retry. POST/PUT/DELETE and any
+        -- unknown method default to ZERO; a caller with an idempotency key
+        -- may still opt in explicitly via transport_retries=1.
+        local method = tostring(req_opts.method or opts.method or "GET"):upper()
+        transport_retries = (method == "GET" or method == "HEAD"
+            or method == "OPTIONS") and 1 or 0
     end
     for attempt = 1, transport_retries + 1 do
         local sink_to_use = opts.sink
@@ -484,10 +521,10 @@ function Client:request(opts)
         logger.warn(
             "HTTP transport retry after transient error:",
             "method=", tostring(req_opts.method),
-            "url=", tostring(req_opts.url),
+            "url=", PluginUtil.safe_url(req_opts.url),
             "api=", tostring(diagnostic_api or "unknown"),
             "attempt=", tostring(attempt),
-            "error=", err_text
+            "error=", PluginUtil.safe_url(err_text)
         )
     end
     -- B-3 (2026-10-20 audit): transport failure reaches this point in TWO
@@ -503,9 +540,9 @@ function Client:request(opts)
         logger.err(
             "HTTP transport failed:",
             "method=", tostring(req_opts.method),
-            "url=", tostring(req_opts.url),
+            "url=", PluginUtil.safe_url(req_opts.url),
             "api=", tostring(diagnostic_api or "unknown"),
-            "error=", err_text
+            "error=", PluginUtil.safe_url(err_text)
         )
         error(err_text)
     end
@@ -613,8 +650,11 @@ function Client:request_follow(opts, max_redirects, url_validator)
     error("Too many redirects")
 end
 
+Client.text_limit_for_url = text_limit_for
+
 function Client:post_json(url, data, opts)
     opts = opts or {}
+    opts.max_bytes = tonumber(opts.max_bytes) or text_limit_for(url)
     local referer = header_value(opts.headers, "Referer") or opts.referer
     local req_opts = merge_req_opts(opts, {
         url = url,
@@ -640,6 +680,7 @@ end
 
 function Client:get_text(url, opts)
     opts = opts or {}
+    opts.max_bytes = tonumber(opts.max_bytes) or text_limit_for(url)
     local accept = header_value(opts.headers, "Accept") or opts.accept
     local referer = header_value(opts.headers, "Referer") or opts.referer
     local req_opts = merge_req_opts(opts, {
@@ -658,6 +699,7 @@ end
 
 function Client:get_public_text(url, opts)
     opts = opts or {}
+    opts.max_bytes = tonumber(opts.max_bytes) or text_limit_for(url)
     local req_opts = merge_req_opts(opts, {
         maxredirects = 5,
         headers = {
@@ -768,6 +810,10 @@ function Client:renew_cookie()
             -- Do not persist renewal cookies until the response explicitly confirms
             -- success; failed renewals must leave the current credential set intact.
             persist_response_cookies = false,
+            -- BUG-16: cookie renewal mutates session state. If the server
+            -- commits and the response is lost, a blind retry would renew
+            -- twice; mark the outcome uncertain instead.
+            transport_retries = 0,
         })
     end)
     if not ok then

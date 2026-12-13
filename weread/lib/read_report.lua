@@ -2,6 +2,7 @@ local Content = require("weread.lib.content")
 local WeRead = require("weread.lib.protocol")
 local PluginUtil = require("weread.lib.plugin_util")
 local ErrorCodes = require("weread.lib.error_codes")
+local GlobalState = require("weread.lib.global_state")
 
 local logger = require("weread.lib.logger").scoped("ReadReport")
 
@@ -239,6 +240,10 @@ function ReadReport:new(options)
         scheduler = options.scheduler,
         get_document = options.get_document,
         detect_book = options.detect_book,
+        -- BUG-09 (2026-12-13): main.lua injects this for page-turn
+        -- deconfliction. The old constructor silently dropped it, so
+        -- _recent_page_update() always saw nil and never deferred a tick.
+        get_last_page_update = options.get_last_page_update,
         position_provider = options.position_provider,
         is_online = options.is_online or function() return true end,
         -- P1-C: one-shot host callback, pcall-guarded at the call site,
@@ -621,6 +626,17 @@ function ReadReport:start(reason)
     self._context_stale = false
     self._context_stale_book = nil
 
+    -- BUG-11 (2026-12-13): with is_doc_only=false, FM and Reader each create
+    -- a plugin instance. Manual background mode used self.task only, so two
+    -- instances could run two 60s timers for the same book. Claim a
+    -- process-wide owner before scheduling; a new owner cancels the old one.
+    local rr_config = self:_config() or {}
+    local is_background = rr_config.mode == "manual"
+        and rr_config.report_on_open == false
+    if is_background then
+        self:_claim_background_owner(book_id)
+    end
+
     local task
     task = function()
         if self.generation ~= generation or self.task ~= task then
@@ -639,6 +655,34 @@ function ReadReport:start(reason)
     return true
 end
 
+local BACKGROUND_OWNER_KEY = "read_report_background_owner"
+-- Injectable seam for isolated specs; production uses the real module.
+ReadReport._global_state = GlobalState
+
+function ReadReport:_claim_background_owner(book_id)
+    local state = self._global_state or ReadReport._global_state
+    local previous = state.get(BACKGROUND_OWNER_KEY)
+    if previous and previous.token ~= self.session_id
+        and type(previous.cancel) == "function" then
+        pcall(previous.cancel)
+    end
+    state.set(BACKGROUND_OWNER_KEY, {
+        token = self.session_id,
+        book_id = tostring(book_id or ""),
+        cancel = function()
+            self:stop("background_owner_replaced")
+        end,
+    })
+end
+
+function ReadReport:_release_background_owner()
+    local state = self._global_state or ReadReport._global_state
+    local owner = state.get(BACKGROUND_OWNER_KEY)
+    if owner and owner.token == self.session_id then
+        state.clear(BACKGROUND_OWNER_KEY)
+    end
+end
+
 function ReadReport:stop(reason)
     reason = reason or "unspecified"
     local had_task = self.task ~= nil
@@ -650,6 +694,7 @@ function ReadReport:stop(reason)
     -- F-02 (2026-10-05 audit): the subprocess job bookkeeping died with the
     -- runner (S-13 removed the fork; no job can ever be in flight here).
     self.next_tick_expected = nil
+    self:_release_background_owner()
     self.state = reason == "suspend" and "suspended"
         or "stopped"
     self.stop_reason = reason

@@ -66,8 +66,8 @@ and `luajson` rocks and spawns `python3 dev/mock_gateway.py` locally.
 
 ## Current Handoff
 
-- Latest: `handoffs/2026-11-15-150516-weread-k4-k4tls-purge-d02-streaming/HANDOFF.md`
-- Branch: main @ 73e9fcd
-- Status: k4tls主线剔除+D-01..D-07全落地+QR改造+LuaSec稳定运行; isword_k4暂停为设计参考库
+- Latest: `handoffs/2026-12-13-230339-v915-release-acceptance-closure/HANDOFF.md`
+- Branch: main @ bfab564
+- Status: 发布验收清单的离线/代码项已补齐，644/0 门禁全绿；38 个文件未提交，未推送/出包/部署。K4/K5 离线导致真机、资源压力、实际请求数与 CI 同 SHA 仍 blocked；详见 HANDOFF.md 与 `/home/doro/reports/weread_K4.koplugin_发布验收核实清单_2026-12-13.md`。
 
 任何 agent 开始工作前，先读上面的 HANDOFF.md。这份指针由 orbital_handoff 维护，手工交接时请同步更新。

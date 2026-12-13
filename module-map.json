@@ -97,8 +97,9 @@
       ]
     },
     "weread/lib/library_db.lua": {
-      "specs": [],
-      "reason": "Device-only sqlite/ffi storage wrapper; requires the on-device database runtime. Schema behaviour is exercised on device; consumers (migrations, main wiring) are gated by luac -p and device smoke tests."
+      "specs": [
+        "spec/offline_catalog_spec.lua"
+      ]
     },
     "weread/lib/logger.lua": {
       "specs": [],
@@ -171,8 +172,9 @@
       "reason": "Device-only provider of the live reader document state (page/progress accessors); cannot be instantiated without a real document. Consumers are covered by content/downloader specs via stubs."
     },
     "weread/lib/scan.lua": {
-      "specs": [],
-      "reason": "Device-only directory scan for cache cleanup (consumed by ui.cache); touches the on-device cache tree layout. Path traversal safety is covered by spec/path_guard_spec.lua which gates the shared path utilities it uses."
+      "specs": [
+        "spec/offline_catalog_spec.lua"
+      ]
     },
     "weread/lib/settings.lua": {
       "specs": [

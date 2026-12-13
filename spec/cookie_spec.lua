@@ -59,3 +59,26 @@ describe("Cookie.has_login_cookie", function()
         assert.is_nil(Cookie.has_login_cookie(nil))
     end)
 end)
+
+-- BUG-06 (2026-12-13): the 32-key ceiling applies only to NEW keys.
+describe("Cookie.merge_set_cookie capacity (BUG-06)", function()
+    it("updates an existing key at the 32-key cap", function()
+        local cookies = {}
+        for i = 1, 32 do cookies["wr_k" .. i] = "old" .. i end
+        Cookie.merge_set_cookie(cookies, "wr_k32=new32")
+        assert.equals("new32", cookies.wr_k32)
+        local count = 0
+        for _ in pairs(cookies) do count = count + 1 end
+        assert.equals(32, count)
+    end)
+
+    it("rejects a 33rd key but allows it after a delete", function()
+        local cookies = {}
+        for i = 1, 32 do cookies["wr_k" .. i] = "v" .. i end
+        Cookie.merge_set_cookie(cookies, "wr_k33=rejected")
+        assert.is_nil(cookies.wr_k33)
+        cookies.wr_k32 = nil
+        Cookie.merge_set_cookie(cookies, "wr_k33=accepted")
+        assert.equals("accepted", cookies.wr_k33)
+    end)
+end)

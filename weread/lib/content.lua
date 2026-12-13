@@ -285,24 +285,20 @@ end
 -- pure Lua and require the recorded entry count. A truncated/empty tmp
 -- archive (power loss, archiver failure) must never replace a good EPUB.
 -- Pure string ops so the spec runtime (plain Lua 5.1, no ffi) can test it.
-local function read_zip_total_entries(path)
-    local f = io.open(path, "rb")
-    if not f then
-        return nil, "cannot open " .. tostring(path)
-    end
+local function le16(a, b)
+    return (a or 0) + (b or 0) * 256
+end
+
+-- Independent central-directory reader. Deliberately does not reuse the
+-- writer's entry count: a truncated or mis-indexed archive must be caught
+-- from the bytes on disk before rename.
+local function read_zip_entry_names(path)
+    local f, open_err = io.open(path, "rb")
+    if not f then return nil, "cannot open epub: " .. tostring(open_err) end
     local size = f:seek("end")
-    if not size or size < 22 then
-        f:close()
-        return nil, "archive too small (" .. tostring(size) .. " bytes)"
-    end
-    -- EOCD is at most 22 bytes + a zip comment (max 65535) from the end.
     local window = math.min(size, 65557)
     f:seek("set", size - window)
     local tail = f:read(window)
-    f:close()
-    if not tail then
-        return nil, "short read"
-    end
     local eocd
     for i = #tail - 21, 1, -1 do
         if tail:sub(i, i + 3) == "PK\005\006" then
@@ -311,34 +307,117 @@ local function read_zip_total_entries(path)
         end
     end
     if not eocd then
-        return nil, "no zip EOCD record (not a valid zip archive)"
+        f:close()
+        return nil, "no zip EOCD record"
     end
-    -- EOCD layout (0-based from sig): 8-9 entries-on-disk, 10-11 total
-    -- entries (u16 LE). A >65535-entry archive would need zip64; the
-    -- streamed writer never produces one.
-    local b1, b2 = tail:byte(eocd + 10, eocd + 11)
-    if not b1 or not b2 then
-        return nil, "truncated EOCD"
+    local total = le16(tail:byte(eocd + 10, eocd + 11))
+    local cd_size = le16(tail:byte(eocd + 12, eocd + 13))
+        + le16(tail:byte(eocd + 14, eocd + 15)) * 65536
+    local cd_offset = le16(tail:byte(eocd + 16, eocd + 17))
+        + le16(tail:byte(eocd + 18, eocd + 19)) * 65536
+    f:seek("set", cd_offset)
+    local cd = f:read(cd_size)
+    f:close()
+    if not cd or #cd < cd_size then
+        return nil, "short central directory"
     end
-    return b1 + b2 * 256
+    local names, offset = {}, 1
+    for _i = 1, total do
+        if cd:sub(offset, offset + 3) ~= "PK\001\002" then
+            return nil, "bad central directory signature"
+        end
+        local name_len = le16(cd:byte(offset + 28, offset + 29))
+        local extra_len = le16(cd:byte(offset + 30, offset + 31))
+        local comment_len = le16(cd:byte(offset + 32, offset + 33))
+        local raw_size = le16(cd:byte(offset + 24, offset + 25))
+            + le16(cd:byte(offset + 26, offset + 27)) * 65536
+        local name = cd:sub(offset + 46, offset + 45 + name_len)
+        if #name ~= name_len then
+            return nil, "truncated central directory name"
+        end
+        names[name] = raw_size
+        offset = offset + 46 + name_len + extra_len + comment_len
+        if offset > #cd + 1 then
+            return nil, "central directory overrun"
+        end
+    end
+    return names
 end
 
---- Verify an assembled EPUB before publishing: file exists, is plausibly
---- sized, and its zip EOCD records at least `min_entries` entries.
---- Returns true, total_entries on success; nil, reason on failure.
-function Content.verify_epub_package(path, min_entries)
-    min_entries = math.max(tonumber(min_entries) or 4, 4)
-    local total, err = read_zip_total_entries(path)
-    if not total then
-        return nil, err
+-- Collect every local target referenced by the generated OPF (manifest
+-- hrefs, spine idrefs and the toc id). External URLs are ignored.
+local function opf_referenced_files(opf)
+    local ids, refs = {}, {}
+    for id, href in opf:gmatch('<item%s+id="([^"]+)"%s+href="([^"]+)"') do
+        ids[id] = href
     end
-    if total < min_entries then
+    for idref in opf:gmatch('<itemref%s+idref="([^"]+)"') do
+        if ids[idref] then refs[#refs + 1] = ids[idref] end
+    end
+    local toc = opf:match('<spine[^>]*%s+toc="([^"]+)"')
+    if toc and ids[toc] then refs[#refs + 1] = ids[toc] end
+    for _id, href in pairs(ids) do
+        if not href:match("^%a[%w+.-]*://") then
+            refs[#refs + 1] = href
+        end
+    end
+    return refs
+end
+
+local EPUB_REQUIRED_ENTRIES = {
+    "mimetype", "META-INF/container.xml", "OEBPS/content.opf",
+    "OEBPS/nav.xhtml", "OEBPS/toc.ncx", "OEBPS/style.css",
+}
+
+local function validate_opf_references(opf, names)
+    for _i, href in ipairs(opf_referenced_files(opf)) do
+        local entry = "OEBPS/" .. href
+        if not names[entry] then
+            return nil, "OPF references missing entry: " .. entry
+        end
+        if (names[entry] or 0) <= 0 then
+            return nil, "OPF references empty entry: " .. entry
+        end
+    end
+    return true
+end
+
+--- Verify an assembled EPUB before publishing: independent central-directory
+--- parse, required entries, optional expected-name set and non-empty payloads.
+function Content.verify_epub_package(path, min_entries, expected_names)
+    min_entries = math.max(tonumber(min_entries) or 4, 4)
+    local names, err = read_zip_entry_names(path)
+    if not names then return nil, err end
+    local count = 0
+    for _name in pairs(names) do count = count + 1 end
+    if count < min_entries then
         return nil, string.format(
             "epub entry count %d < expected minimum %d (truncated publish?)",
-            total, min_entries)
+            count, min_entries)
     end
-    return true, total
+    for _i, required in ipairs(EPUB_REQUIRED_ENTRIES) do
+        if not names[required] then
+            return nil, "missing required epub entry: " .. required
+        end
+        if names[required] <= 0 then
+            return nil, "empty required epub entry: " .. required
+        end
+    end
+    if type(expected_names) == "table" then
+        local list = expected_names[1] and expected_names or {}
+        for _i, name in ipairs(list) do
+            if not names[name] then
+                return nil, "expected entry missing from archive: " .. name
+            end
+            if names[name] <= 0 then
+                return nil, "expected entry is empty: " .. name
+            end
+        end
+    end
+    return true, count
 end
+
+Content._verify_epub_references = validate_opf_references
 
 local function write_epub(path, entries)
     local tmp_path = path .. ".tmp"
@@ -367,11 +446,25 @@ local function write_epub(path, entries)
         end
     end
 
+    local entry_names = {}
+    local opf_data
+    for _i, entry in ipairs(entries) do
+        entry_names[#entry_names + 1] = entry.name
+        if entry.name == "OEBPS/content.opf" then opf_data = entry.data end
+    end
+    if opf_data then
+        local name_set = {}
+        for _i, name in ipairs(entry_names) do name_set[name] = 1 end
+        local ok_refs, ref_err = Content._verify_epub_references(opf_data, name_set)
+        if not ok_refs then
+            os.remove(tmp_path)
+            error("epub OPF reference check failed: " .. tostring(ref_err))
+        end
+    end
     archive:close()
-    -- B-4 (2026-10-20 audit): verify the tmp archive before publishing —
-    -- write_epub adds exactly #entries files (mimetype deduped), so the
-    -- EOCD must record at least that many.
-    local ok_verify, v_err = Content.verify_epub_package(tmp_path, #entries)
+    -- B-4 + V2 BUG-03: independent central-directory verification of every
+    -- expected entry, not just a writer-supplied EOCD count.
+    local ok_verify, v_err = Content.verify_epub_package(tmp_path, #entries, entry_names)
     if not ok_verify then
         os.remove(tmp_path)
         error("epub verification failed before publish: " .. tostring(v_err))
@@ -578,18 +671,45 @@ local function swap_positions(encoded)
 end
 
 local function reverse_swaps(encoded, positions)
-    local chars = {}
-    for i = 1, #encoded do
-        chars[i] = encoded:sub(i, i)
+    -- OPT-01: LuaJIT uses one fixed FFI buffer (no per-byte Lua strings);
+    -- strict Lua 5.1 falls back to a byte-number table rebuilt in chunks.
+    local byte_count = #encoded
+    if ok_ffi and ffi and type(ffi.new) == "function" then
+        local ok_buf, buf = pcall(ffi.new, "unsigned char[?]", byte_count)
+        if ok_buf and buf then
+            for i = 1, byte_count do buf[i - 1] = encoded:byte(i) end
+            for i = #positions, 1, -2 do
+                for k = 1, 0, -1 do
+                    local left = positions[i] + k
+                    local right = positions[i - 1] + k
+                    buf[left], buf[right] = buf[right], buf[left]
+                end
+            end
+            return ffi.string(buf, byte_count)
+        end
+    end
+    local bytes = {}
+    for i = 1, byte_count do
+        bytes[i] = encoded:byte(i)
     end
     for i = #positions, 1, -2 do
         for k = 1, 0, -1 do
             local left = positions[i] + k + 1
             local right = positions[i - 1] + k + 1
-            chars[left], chars[right] = chars[right], chars[left]
+            bytes[left], bytes[right] = bytes[right], bytes[left]
         end
     end
-    return table.concat(chars)
+    -- Lua 5.1's unpack stack limit is lower than LuaJIT's; 4096 stays safe
+    -- in the strict CI sentinel while still amortising allocations.
+    local CHUNK = 4096
+    local parts, part_count = {}, 0
+    local n = #bytes
+    for start = 1, n, CHUNK do
+        local finish = math.min(start + CHUNK - 1, n)
+        part_count = part_count + 1
+        parts[part_count] = string.char(unpack(bytes, start, finish))
+    end
+    return table.concat(parts)
 end
 
 local function decode_encoded_body(body)
@@ -741,7 +861,10 @@ function Content.save_chapter_epub(settings, book, chapter, xhtml, assets, css)
         -- peak memory stays at one chapter's assets instead of the whole book.
         local asset_data = asset.data
         if asset_data == nil and asset.file then
-            asset_data = Content.read_file(asset.file) or ""
+            asset_data = Content.read_required_file(asset.file, "chapter asset")
+        end
+        if asset_data == nil or #asset_data == 0 then
+            error("chapter asset has no data: " .. tostring(asset.href), 0)
         end
         table.insert(asset_entries, { name = "OEBPS/" .. asset.href, data = asset_data })
     end
@@ -824,6 +947,60 @@ function Content.read_file(path)
     local data = file:read("*a")
     file:close()
     return data
+end
+
+-- BUG-03 (2026-12-13): reading failure is NOT legitimate empty content.
+-- Callers that publish an EPUB must fail loudly rather than substituting ""
+-- and shipping an archive that merely has the expected number of entries.
+function Content.file_exists(path)
+    if type(path) ~= "string" or path == "" then
+        return false
+    end
+    local file = io.open(path, "rb")
+    if not file then
+        return false
+    end
+    file:close()
+    return true
+end
+
+function Content.read_required_file(path, label)
+    local data = Content.read_file(path)
+    if data == nil then
+        error("missing required EPUB input (" .. tostring(label or "file") .. "): "
+            .. tostring(path), 0)
+    end
+    if #data == 0 then
+        error("empty required EPUB input (" .. tostring(label or "file") .. "): "
+            .. tostring(path), 0)
+    end
+    return data
+end
+
+-- BUG-02 (2026-12-13): asset.file may be an absolute spool path written by
+-- the download layer. Normalize it back to the canonical spool-relative
+-- form once, instead of running basename_safe() over the whole path (which
+-- turned every slash into an underscore and produced a dangling reference).
+function Content.spool_asset_relative_path(spool, file)
+    local rel = tostring(file or "")
+    if rel == "" then
+        return nil, "empty asset path"
+    end
+    if rel:sub(1, 1) == "/" then
+        local prefix = spool:gsub("/+$", "") .. "/"
+        if rel:sub(1, #prefix) ~= prefix then
+            return nil, "asset path outside spool"
+        end
+        rel = rel:sub(#prefix + 1)
+    end
+    if rel:sub(1, 1) == "/" or rel:find("^%.[%/]") or rel:find("/%.%./")
+        or rel:find("/%.%.$") or rel:find("%.%.") then
+        return nil, "unsafe asset path"
+    end
+    if rel:sub(1, 7) ~= "assets/" then
+        return nil, "asset path not in spool assets directory"
+    end
+    return rel
 end
 
 -- Public atomic writer (the internal write_file does tmp+rename+close check).
@@ -910,11 +1087,16 @@ function Content.spool_chapter(settings, book, uid, xhtml, assets)
                     file = "assets/" .. safe_uid .. "/" .. asset_file,
                 })
             elseif asset.file then
-                -- D-02: already written by download layer — reference directly.
-                -- file may be absolute or relative to the spool dir.
-                local rel = asset.file
-                if rel:match("^/") then
-                    rel = "assets/" .. safe_uid .. "/" .. basename_safe(rel)
+                -- D-02: already written by download layer. BUG-02: keep the
+                -- canonical spool-relative path (absolute paths are stripped
+                -- of the spool prefix) and reject anything outside assets/.
+                local rel, rel_err = Content.spool_asset_relative_path(spool, asset.file)
+                if not rel then
+                    error("invalid spool asset path: " .. tostring(rel_err), 0)
+                end
+                local full = spool .. "/" .. rel
+                if Content.read_file(full) == nil then
+                    error("spool asset does not exist: " .. full, 0)
                 end
                 table.insert(assets_meta, {
                     href = asset.href,
@@ -1094,13 +1276,18 @@ function Content.save_book_epub_streamed(settings, book, chapters, body_paths, a
         error("failed to open archive for writing: " .. tostring(archive.err))
     end
     local mtime = os.time()
+    local entry_names = {}
+    local function add_entry(name, data, mt)
+        entry_names[#entry_names + 1] = name
+        archive:addFileFromMemory(name, data, mt or mtime)
+    end
     archive:setZipCompression("store")
-    archive:addFileFromMemory("mimetype", "application/epub+zip", mtime)
+    add_entry("mimetype", "application/epub+zip", mtime)
     archive:setZipCompression("deflate")
-    archive:addFileFromMemory("META-INF/container.xml", [[<?xml version="1.0" encoding="utf-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>]], mtime)
+    add_entry("META-INF/container.xml", [[<?xml version="1.0" encoding="utf-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>]], mtime)
     if cover_data and #cover_data > 0 then
-        archive:addFileFromMemory("OEBPS/" .. cover_img_href, cover_data, mtime)
-        archive:addFileFromMemory("OEBPS/text/cover.xhtml", cover_xhtml, mtime)
+        add_entry("OEBPS/" .. cover_img_href, cover_data, mtime)
+        add_entry("OEBPS/text/cover.xhtml", cover_xhtml, mtime)
     end
     local spool = Content.spool_dir(settings, book)
     for chapter_index, chapter in ipairs(chapters or {}) do
@@ -1109,7 +1296,10 @@ function Content.save_book_epub_streamed(settings, book, chapters, body_paths, a
         -- the fallback (and what a resumed re-render reads from).
         local body = Content.read_file(Content.spool_rendered_path(settings, book, uid))
             or Content.read_file(body_paths and body_paths[uid])
-            or Content.read_file(Content.spool_body_path(settings, book, uid)) or ""
+            or Content.read_file(Content.spool_body_path(settings, book, uid))
+        if not body or #body == 0 then
+            error("missing or empty chapter body for uid=" .. tostring(uid), 0)
+        end
         local title = chapter.title or ("Chapter " .. uid)
         local chapter_xhtml = [[<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
@@ -1122,16 +1312,23 @@ function Content.save_book_epub_streamed(settings, book, chapters, body_paths, a
 ]] .. body_fragment(body) .. [[
 </body>
 </html>]]
-        archive:addFileFromMemory("OEBPS/" .. chapter_filenames[chapter_index], chapter_xhtml, mtime)
+        add_entry("OEBPS/" .. chapter_filenames[chapter_index], chapter_xhtml, mtime)
     end
     for _asset_index, asset in ipairs(asset_list) do
-        local data = Content.read_file(spool .. "/" .. asset.file) or ""
-        archive:addFileFromMemory("OEBPS/" .. asset.href, data, mtime)
+        local data = Content.read_required_file(spool .. "/" .. asset.file, "book asset")
+        add_entry("OEBPS/" .. asset.href, data, mtime)
     end
-    archive:addFileFromMemory("OEBPS/content.opf", opf, mtime)
-    archive:addFileFromMemory("OEBPS/nav.xhtml", nav, mtime)
-    archive:addFileFromMemory("OEBPS/toc.ncx", ncx, mtime)
-    archive:addFileFromMemory("OEBPS/style.css", css, mtime)
+    add_entry("OEBPS/content.opf", opf, mtime)
+    add_entry("OEBPS/nav.xhtml", nav, mtime)
+    add_entry("OEBPS/toc.ncx", ncx, mtime)
+    add_entry("OEBPS/style.css", css, mtime)
+    local name_set = {}
+    for _i, name in ipairs(entry_names) do name_set[name] = true end
+    local ok_refs, ref_err = Content._verify_epub_references(opf, name_set)
+    if not ok_refs then
+        os.remove(tmp_path)
+        error("epub OPF reference check failed: " .. tostring(ref_err))
+    end
     archive:close()
     -- B-4 (2026-10-20 audit): verify the tmp archive before publishing.
     -- Count exactly what this assembly added: mimetype + container.xml
@@ -1142,7 +1339,7 @@ function Content.save_book_epub_streamed(settings, book, chapters, body_paths, a
         n_added = n_added + 2
     end
     n_added = n_added + #(chapters or {}) + #asset_list + 4
-    local ok_verify, v_err = Content.verify_epub_package(tmp_path, n_added)
+    local ok_verify, v_err = Content.verify_epub_package(tmp_path, n_added, entry_names)
     if not ok_verify then
         os.remove(tmp_path)
         error("epub verification failed before publish: " .. tostring(v_err))
@@ -1264,7 +1461,42 @@ function Content.download_remote_images(client, settings, book, xhtml, used_name
         if progress then
             progress(index, img_total)
         end
-        local cached_href = remote_image_hrefs[url]
+        -- BUG-12 (2026-12-13): the cache used to hold only an href string,
+        -- was populated BEFORE the size/count check and before write, and a
+        -- cache hit never added the asset to THIS assembly's manifest.
+        -- A cached value is now a full descriptor and is trusted only after
+        -- its backing file/data is revalidated for the current assembly.
+        local cached = remote_image_hrefs[url]
+        local cached_href
+        if type(cached) == "table" and type(cached.href) == "string" then
+            local usable = false
+            if cached.file and Content.file_exists(cached.file) then
+                usable = true
+            elseif cached.data and #cached.data > 0 then
+                usable = true
+            end
+            if usable and total_bytes + (cached.bytes or #(cached.data or "")) <= MAX_CHAPTER_ASSET_BYTES
+                and #assets < MAX_CHAPTER_ASSET_COUNT then
+                local already = false
+                for _, existing in ipairs(assets) do
+                    if existing.href == cached.href then
+                        already = true
+                        break
+                    end
+                end
+                if not already then
+                    local hit_asset = { href = cached.href, media_type = cached.media_type }
+                    if cached.file then
+                        hit_asset.file = cached.file
+                    else
+                        hit_asset.data = cached.data
+                    end
+                    table.insert(assets, hit_asset)
+                    total_bytes = total_bytes + (cached.bytes or #(cached.data or ""))
+                end
+                cached_href = cached.href
+            end
+        end
         if cached_href then
             return "src=" .. quote .. "../" .. cached_href .. quote
         end
@@ -1288,7 +1520,6 @@ function Content.download_remote_images(client, settings, book, xhtml, used_name
         local seed = basename((url:match("^[^%?#]+") or url))
         local fname = unique_asset_name(used_names, seed ~= "" and seed or ("img" .. tostring(index)), ext)
         local href = "images/" .. fname
-        remote_image_hrefs[url] = href
         if total_bytes + #data > MAX_CHAPTER_ASSET_BYTES or #assets >= MAX_CHAPTER_ASSET_COUNT then
             logger.warn("remote image limit reached, skipping:", "bytes=", tostring(total_bytes))
             return "src=" .. quote .. src .. quote
@@ -1301,8 +1532,14 @@ function Content.download_remote_images(client, settings, book, xhtml, used_name
             total_bytes = total_bytes + #data
         else
             asset_entry.data = data
+            total_bytes = total_bytes + #data
         end
         table.insert(assets, asset_entry)
+        -- Cache only after the limit check and successful write/memory keep.
+        remote_image_hrefs[url] = {
+            href = href, media_type = mt, file = asset_entry.file,
+            data = asset_entry.data, bytes = #data,
+        }
         return "src=" .. quote .. "../" .. href .. quote
     end)
     return body, assets

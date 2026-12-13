@@ -98,7 +98,10 @@ function M.scope_for_url(url)
         if path:find("/web/mp/", 1, true) == 1 then
             return "mp"
         end
-        if path:find("/web/login/", 1, true) == 1 then
+        if path:find("/web/login/", 1, true) == 1
+            or path:find("/api/auth/", 1, true) == 1 then
+            -- ENG-05: QR uid/otp/loginInfo endpoints are /api/auth/*, not
+            -- /web/login/*. They used to be classified as "asset" (spacing 0).
             return "login"
         end
         -- res./cdn./p* image subdomains carry non-/web/ paths.

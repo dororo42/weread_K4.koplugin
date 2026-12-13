@@ -9,6 +9,7 @@ local Geom = require("ui/geometry")
 local I18n = require("weread.lib.i18n")
 local InputDialog = require("ui/widget/inputdialog")
 local logger = require("weread.lib.logger").scoped("QRLogin")
+local PluginUtil = require("weread.lib.plugin_util")
 local QRMessage = require("ui/widget/qrmessage")
 local T = require("ffi/util").template
 local TextWidget = require("ui/widget/textwidget")
@@ -125,6 +126,11 @@ local function error_text(err)
         return text:sub(1, 300) .. "..."
     end
     return text
+end
+
+local function pacing_wait_seconds(err)
+    local seconds = error_text(err):match("weread_pacing_wait:(%d+):")
+    return tonumber(seconds)
 end
 
 local function is_timeout_error(err)
@@ -466,6 +472,15 @@ function QRLogin:cancel()
 end
 
 function QRLogin:start()
+    -- V2 §7.4: show an actionable risk notice once per process before the
+    -- first login/network request. It is transient so K4 users keep the
+    -- documented Back/Menu exit path and no extra confirmation is required.
+    if not self._risk_notice_shown then
+        self._risk_notice_shown = true
+        self.host:showTransientInfo(_(
+            "Third-party WeRead plugins may risk account suspension. "
+            .. "Use the official app or Kindle browser web reader if you need a supported path."), 6)
+    end
     if not self.host:isNetworkOnline() then
         self.host:showOffline(_("QR login"))
         return
@@ -579,8 +594,11 @@ function QRLogin:_show_qr(uid, generation)
     end)
 end
 
-function QRLogin:_schedule_poll(uid, generation)
-    UIManager:scheduleIn(0.5, function()
+function QRLogin:_schedule_poll(uid, generation, delay)
+    -- A timer tick is NOT an HTTP request. The in-flight/cooldown checks in
+    -- _poll decide whether a request actually happens; pacing waits reschedule
+    -- the tick instead of forcing a request every 0.5s.
+    UIManager:scheduleIn(delay or 0.5, function()
         if generation == self.generation and self.qr_dialog then
             self:_poll(uid, generation)
         end
@@ -598,14 +616,37 @@ function QRLogin:_poll(uid, generation, otp)
         return
     end
 
+    if self._poll_in_flight then
+        return
+    end
+    self._poll_in_flight = true
     local ok, result = pcall(function()
         return self:_poll_protocol(uid, otp or "")
     end)
+    self._poll_in_flight = false
     if generation ~= self.generation then
         return
     end
     if not ok then
-        if is_timeout_error(result) then
+        -- BUG-15: transport-level pacing waits are not failures. Respect the
+        -- shared cooldown by scheduling the next TICK after the requested
+        -- delay; no HTTP request is made during that window.
+        local wait = pacing_wait_seconds(result)
+        if wait then
+            logger.dbg("QR poll deferred by pacing:", tostring(wait))
+            self:_schedule_poll(uid, generation, math.max(0.5, wait))
+            return
+        end
+        -- BUG-15 (2026-12-13): the real Client raises transport errors (it
+        -- does not return data=nil). The existing return-shape guard handled
+        -- "closed"/reset, but a thrown "connection reset" still reached the
+        -- fatal branch. Reuse the project's shared transient classifier;
+        -- the hard 5-minute session timeout above still bounds retries.
+        local transient = is_timeout_error(result)
+            or (PluginUtil and type(PluginUtil.is_transient_transport_error)
+                == "function" and PluginUtil.is_transient_transport_error(result))
+        if transient then
+            logger.dbg("QR poll transport pending:", error_text(result))
             self:_schedule_poll(uid, generation)
             return
         end
@@ -683,15 +724,25 @@ function QRLogin:_show_otp(uid, generation, error_message)
                         UIManager:close(dialog)
                         self.host:showBusy(_("Verifying login..."))
                         self.host:runOnlineTask(_("QR login"), function()
+                            if self._poll_in_flight then
+                                self.host:closeBusy()
+                                return
+                            end
+                            self._poll_in_flight = true
                             local ok, result = pcall(function()
                                 return self:_poll_protocol(uid, otp)
                             end)
+                            self._poll_in_flight = false
                             self.host:closeBusy()
                             if generation ~= self.generation then
                                 return
                             end
                             if not ok then
-                                if is_timeout_error(result) then
+                                local wait = pacing_wait_seconds(result)
+                                if wait then
+                                    self:_show_otp(uid, generation,
+                                        _("Verification deferred. Please retry shortly."))
+                                elseif is_timeout_error(result) then
                                     self:_show_otp(uid, generation, _("Verification timed out. Please try again."))
                                 else
                                     logger.err("OTP verification failed:", error_text(result))

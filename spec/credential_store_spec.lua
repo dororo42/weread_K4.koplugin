@@ -130,8 +130,18 @@ describe("CredentialStore.sanitize", function()
         assert.is_nil(CredentialStore.sanitize({ api_key = "x\r\ny" }))
         assert.is_nil(CredentialStore.sanitize({ cookies = "x" }))
         assert.is_nil(CredentialStore.sanitize({ cookies = { wr_skey = "a;b" } }))
-        assert.is_nil(CredentialStore.sanitize({ cookies = { tracker = "x" } }))
         assert.is_nil(CredentialStore.sanitize({ account = "x" }))
+        -- BUG-05: a valid auxiliary Cookie is shared with Cookie.merge and
+        -- must NOT invalidate the whole credential file.
+        local clean = CredentialStore.sanitize({ api_key = "wrk-1",
+            cookies = { wr_skey = "abc", ptcz = "pt", RK = "rk", pgv_pvid = "pv",
+                tracker = "ignored" } })
+        assert.is_not_nil(clean)
+        assert.equals("abc", clean.cookies.wr_skey)
+        assert.equals("pt", clean.cookies.ptcz)
+        assert.equals("rk", clean.cookies.RK)
+        assert.equals("pv", clean.cookies.pgv_pvid)
+        assert.is_nil(clean.cookies.tracker)
     end)
 
     it("enforces the per-value size cap", function()
@@ -178,5 +188,39 @@ describe("CredentialStore with hostile ffi (posix_h missing declarations)", func
         package.preload["ffi"] = nil
         package.loaded["ffi"] = nil
         package.loaded["weread.lib.credential_store"] = nil
+    end)
+end)
+
+-- BUG-05/07 (2026-12-13): auxiliary cookies round-trip; chmod failure must
+-- not be reported as a successful credential write.
+describe("CredentialStore release-gate failure paths (BUG-05/07)", function()
+    before_each(reset)
+
+    it("round-trips auxiliary cookies together with critical wr_* fields", function()
+        local store = assert(CredentialStore.new(TEST_PATH))
+        assert.is_true(store:save({
+            api_key = "wrk-aux",
+            cookies = { wr_skey = "skey", wr_gid = "gid", ptcz = "pt",
+                RK = "rk", pgv_pvid = "pv" },
+        }))
+        local loaded = store:load()
+        assert.equals("skey", loaded.cookies.wr_skey)
+        assert.equals("gid", loaded.cookies.wr_gid)
+        assert.equals("pt", loaded.cookies.ptcz)
+        assert.equals("rk", loaded.cookies.RK)
+        assert.equals("pv", loaded.cookies.pgv_pvid)
+    end)
+
+    it("does not return success when chmod fails", function()
+        local store = assert(CredentialStore.new(TEST_PATH))
+        assert.is_true(store:save({ api_key = "first" }))
+        local saved_execute = os.execute
+        rawset(os, "execute", function() return false, "chmod failed" end)
+        local ok, err = store:save({ api_key = "second" })
+        rawset(os, "execute", saved_execute)
+        assert.is_nil(ok)
+        assert.is_not_nil(err)
+        local loaded = store:load()
+        assert.equals("first", loaded.api_key)
     end)
 end)

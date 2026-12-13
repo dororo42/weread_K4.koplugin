@@ -274,3 +274,15 @@ describe("Protocol make_read_payload time_only", function()
         assert.is_nil(payload.rt)
     end)
 end)
+
+-- ENG-05 (2026-12-13): payload builders must not mutate caller-owned opts.
+describe("Protocol payload builders preserve caller options (ENG-05)", function()
+    it("does not delete time_only from a reused options table", function()
+        install_stubs()
+        local opts = { book_id = "B1", chapter_uid = 1, position = 500,
+            percent = 42, time_only = true }
+        P().make_enter_read_payload(opts)
+        assert.is_true(opts.time_only)
+        uninstall_stubs()
+    end)
+end)

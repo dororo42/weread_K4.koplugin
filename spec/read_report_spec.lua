@@ -636,3 +636,47 @@ describe("ReadReport real-time window boundaries", function()
         report:stop("test")
     end)
 end)
+
+-- BUG-09 (2026-12-13): host-injected callbacks must survive construction.
+describe("ReadReport constructor host callbacks (BUG-09)", function()
+    it("stores get_last_page_update for page-turn deconfliction", function()
+        local called = 0
+        local report = ReadReport:new{
+            settings = { get = function() return {} end, set = function() end,
+                flush = function() end },
+            client = {}, scheduler = { scheduleIn = function() end,
+                unschedule = function() end },
+            get_document = function() return {} end,
+            detect_book = function() return "B1" end,
+            get_last_page_update = function() called = called + 1; return 42 end,
+        }
+        assert.is_function(report.get_last_page_update)
+        assert.equals(42, report:get_last_page_update())
+        assert.equals(1, called)
+    end)
+end)
+
+-- BUG-11 (2026-12-13): process-wide owner must hand over cleanly.
+describe("ReadReport background owner handover (BUG-11)", function()
+    it("cancels the previous instance before the replacement takes ownership", function()
+        local store = {}
+        local fake_state = {
+            get = function(key) return store[key] end,
+            set = function(key, value) store[key] = value end,
+            clear = function(key) store[key] = nil end,
+        }
+        local saved = ReadReport._global_state
+        ReadReport._global_state = fake_state
+        local stopped = 0
+        local first = { session_id = "first", stop = function() stopped = stopped + 1 end }
+        local second = { session_id = "second", stop = function() stopped = stopped + 1 end }
+        setmetatable(first, { __index = ReadReport })
+        setmetatable(second, { __index = ReadReport })
+        first:_claim_background_owner("B1")
+        second:_claim_background_owner("B1")
+        assert.equals(1, stopped, "old owner must be cancelled exactly once")
+        assert.equals("second", store.read_report_background_owner.token)
+        second:_release_background_owner()
+        ReadReport._global_state = saved
+    end)
+end)

@@ -23,10 +23,13 @@ DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 # table constructor). Anchor on the line to avoid matching diagnostics like
 # logger.info("version=", self.version) in main.lua.
 VERSION_PATTERN = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.MULTILINE)
-# README quotes the version with an optional leading "v". Do not match the
-# upstream baseline "v0.6.0" or "v1.4.0": only full 0.6.0-k4-v9.X strings.
+# README quotes the version with an optional leading "v". ENG-06: derive the
+# regex from the actual branch prefix and allow ANY numeric minor (v10+ too)
+# instead of hard-coding `v9.\d+` in the gate itself.
 DOC_VERSION_FILES = ("README.md",)
-DOC_VERSION_PATTERN = re.compile(r"v?(0\.6\.0-k4-v9\.\d+)")
+BRANCH_PREFIX = "0.6.0-k4-v"
+DOC_VERSION_PATTERN = re.compile(
+    r"v?(" + re.escape(BRANCH_PREFIX) + r"\d+(?:\.\d+)*)")
 
 
 def read_version(path: Path, label: str):
@@ -69,7 +72,7 @@ def main() -> int:
             return 1
         found = DOC_VERSION_PATTERN.findall(path.read_text(encoding="utf-8"))
         if not found:
-            print(f"[FAIL] {rel}: no 0.6.0-k4-vX.Y version literal found")
+            print(f"[FAIL] {rel}: no {BRANCH_PREFIX}<number> version literal found")
             return 1
         drift = sorted({v for v in found if v != meta_version})
         if drift:

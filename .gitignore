@@ -13,3 +13,6 @@ wereadr_*.md
 
 # Handoff kits stay local-only (agent-handoff: never committed/pushed).
 handoffs/
+
+# Superseded release artifacts kept locally for audit; never shipped.
+*.superseded-*

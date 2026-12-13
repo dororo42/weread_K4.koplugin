@@ -163,10 +163,13 @@ function Downloader:_endStandby()
 end
 
 function Downloader:_releaseStandby(dl)
-    if dl and dl.standby_guard then
-        dl.standby_guard = nil
-        self:_endStandby()
+    -- BUG-13 (2026-12-13): error cleanup is unconditional; the guard may not
+    -- have been acquired yet when a resume-scan step throws.
+    if not dl or not dl.standby_guard then
+        return
     end
+    dl.standby_guard = nil
+    self:_endStandby()
 end
 
 function Downloader:_notifyCompletion(dl, ok, value)
@@ -359,7 +362,7 @@ function Downloader:_scheduleGuarded(dl, step_fn, delay)
             dl._barrier_defers = 0
         end
         local ok, err = xpcall(step_fn, debug.traceback)
-        if not ok and dl.standby_guard then
+        if not ok then
             self:_releaseStandby(dl)
             if dl.progress_dialog then
                 dl.progress_dialog:close()
@@ -842,24 +845,43 @@ function Downloader:_startDownload(book, chapters, suffix, options, resume)
                     if ch then
                         local body_path = Content.spool_body_path(self.settings, dl.book, uid)
                         local body = Content.read_file(body_path)
-                        -- B2: a spooled body with a length marker must match
-                        -- its recorded size — a half-written file re-downloads.
-                        if body and Content.spool_body_complete(self.settings, dl.book, uid, body) then
-                            dl.selected[#dl.selected + 1] = ch
-                            dl.body_paths[uid] = body_path
-                            local meta_ok, meta = pcall(function()
-                                return self.client:json_decode(
-                                    Content.read_file(Content.spool_assets_meta_path(self.settings, dl.book, uid)) or "[]")
+                        -- BUG-04 (2026-12-13): commit a resumed chapter ONLY
+                        -- after body + asset metadata + every referenced file
+                        -- pass validation. The previous order marked the
+                        -- chapter selected first, then treated a missing or
+                        -- corrupt meta file as "[]" — producing a missing-
+                        -- images EPUB that looked structurally complete.
+                        local meta_file = Content.spool_assets_meta_path(self.settings, dl.book, uid)
+                        local meta_blob = Content.read_file(meta_file)
+                        local meta_ok, meta = false, nil
+                        if meta_blob ~= nil then
+                            meta_ok, meta = pcall(function()
+                                return self.client:json_decode(meta_blob)
                             end)
-                            if meta_ok and type(meta) == "table" then
-                                dl.assets_by_uid[uid] = meta
+                        end
+                        local assets_valid = meta_ok and type(meta) == "table"
+                        if assets_valid then
+                            local spool = Content.spool_dir(self.settings, dl.book)
+                            for _i, asset in ipairs(meta) do
+                                if type(asset) ~= "table" or type(asset.file) ~= "string"
+                                    or not Content.file_exists(spool .. "/" .. asset.file) then
+                                    assets_valid = false
+                                    break
+                                end
                             end
+                        end
+                        if body and Content.spool_body_complete(self.settings, dl.book, uid, body)
+                            and assets_valid then
+                            self:_commitSelected(dl, uid, ch, body_path, meta)
                             if not dl.footnotes_done then
                                 local scan_ok, ch_scan = pcall(Footnotes.scan_chapter, body, ch)
                                 if scan_ok then
                                     dl.footnote_scans[uid] = ch_scan
                                 end
                             end
+                        else
+                            logger.warn("resume scan rejected incomplete chapter:", "uid=", uid,
+                                "body=", tostring(body ~= nil), "assets=", tostring(assets_valid))
                         end
                     end
                 end
@@ -869,7 +891,10 @@ function Downloader:_startDownload(book, chapters, suffix, options, resume)
                     begin_download()
                 end
             end
-            scan_step()
+            -- BUG-13: the first batch MUST share the guarded entry point.
+            -- A direct call here left resume-scan failures outside the
+            -- cleanup/completion state machine.
+            self:_scheduleGuarded(dl, scan_step, 0)
         elseif dl.prefetch then
             -- Give the transient start notice enough event-loop time to paint
             -- and close before synchronous network work begins. Otherwise the
@@ -945,6 +970,23 @@ local function is_session_error(err)
         end
     end
     return false
+end
+
+-- BUG-04 (2026-12-13): one place commits a chapter to the publish list.
+-- A uid is admitted once; a failed write can never leave half of the old
+-- state behind, and a retry cannot append the same chapter twice.
+function Downloader:_commitSelected(dl, uid, chapter, body_path, assets_meta)
+    dl.selected_uids = dl.selected_uids or {}
+    if dl.selected_uids[uid] then
+        return false
+    end
+    dl.selected_uids[uid] = true
+    table.insert(dl.selected, chapter)
+    dl.body_paths = dl.body_paths or {}
+    dl.body_paths[uid] = body_path
+    dl.assets_by_uid = dl.assets_by_uid or {}
+    dl.assets_by_uid[uid] = assets_meta or {}
+    return true
 end
 
 function Downloader:_failChapter(dl, err)
@@ -1190,11 +1232,20 @@ function Downloader:_finishChapter(dl)
     -- instead of accumulating everything in RAM (256MB limit on K4).
     local body_path, assets_meta = Content.spool_chapter(
         self.settings, dl.book, uid, xhtml, chapter_assets or {})
-    dl.body_paths = dl.body_paths or {}
-    dl.body_paths[uid] = body_path
-    dl.assets_by_uid = dl.assets_by_uid or {}
-    dl.assets_by_uid[uid] = assets_meta or {}
-    table.insert(dl.selected, chapter)
+    -- BUG-04: write asset metadata FIRST, then commit the in-memory publish
+    -- list. If persistence fails, the chapter remains in dl.failed and the
+    -- retry path reuses the same idempotent commit helper.
+    local meta_ok, meta_err = pcall(function()
+        local meta_path = Content.spool_assets_meta_path(self.settings, dl.book, uid)
+        Content.write_file(meta_path, self.client:json_encode(assets_meta or {}))
+    end)
+    if not meta_ok then
+        logger.warn("asset metadata persist failed, failing chapter:", "chapter_uid=", uid,
+            "error=", log_error(meta_err))
+        self:_failChapter(dl, "asset metadata persist failed: " .. log_error(meta_err))
+        return
+    end
+    self:_commitSelected(dl, uid, chapter, body_path, assets_meta)
     -- D-01 (2026-11-15 user audit): a chapter that failed in a previous
     -- session and succeeded on this resume must leave dl.failed, otherwise
     -- the completion check (#dl.failed > 0) aborts a fully recovered book
@@ -1205,23 +1256,6 @@ function Downloader:_finishChapter(dl)
                 table.remove(dl.failed, i)
             end
         end
-    end
-    -- Persist per-chapter asset metadata so a resume can rebuild the EPUB
-    -- without re-downloading assets.
-    local meta_ok, meta_err = pcall(function()
-        local meta_path = Content.spool_assets_meta_path(self.settings, dl.book, uid)
-        local encoded = self.client:json_encode(assets_meta or {})
-        Content.write_file(meta_path, encoded)
-    end)
-    if not meta_ok then
-        -- D-04 (2026-11-15 user audit): asset metadata is part of chapter
-        -- integrity — a chapter recorded as complete without its asset meta
-        -- JSON resumes into a missing-images EPUB. Fail the chapter instead
-        -- of marking it complete; the spooled body stays for the next resume.
-        logger.warn("asset metadata persist failed, failing chapter:", "chapter_uid=", uid,
-            "error=", log_error(meta_err))
-        self:_failChapter(dl, "asset metadata persist failed: " .. log_error(meta_err))
-        return
     end
     -- v4.0: persist download progress for breakpoint resume.
     self:_saveProgress(dl)

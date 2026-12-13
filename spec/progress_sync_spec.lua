@@ -14,6 +14,12 @@
 -- normalize_remote runs for real (pure-Lua position_mapper) with minimal
 -- gateway-shaped responses.
 local PS = require("weread.lib.progress_sync")
+local GlobalState = require("weread.lib.global_state")
+
+-- BUG-01: upload ownership is process-wide; isolate each spec case.
+before_each(function()
+    GlobalState.clear("weread_progress_upload_owner")
+end)
 
 describe("progress_sync._fetch_remote gateway-first pull", function()
     -- Minimal valid progress payload: find_progress_node() accepts a top
@@ -602,5 +608,182 @@ describe("progress_sync.capture_local position_catalog cache (81e139a port)", fu
         assert.equals(2, opts.chapter_calls)
         assert.is_true(obj.document_context.position_catalog ~= nil)
         assert.is_true(obj.document_context.position_catalog ~= old_catalog)
+    end)
+end)
+
+-- BUG-01 (2026-12-13 report): document-close upload is a detached snapshot.
+-- run_online() schedules the attempt with UIManager's 0.1s delay; the close
+-- path then bumps generation and clears current_book_id. The old guard made
+-- the queued attempt exit before any HTTP request was issued.
+describe("progress_sync detached document-close upload (BUG-01)", function()
+    local function make_close_self()
+        GlobalState.clear("weread_progress_upload_owner")
+        local scheduled = {}
+        local uploaded = {}
+        local obj = {
+            generation = 3,
+            uploading = false,
+            state = "verified",
+            current_book_id = "B1",
+            verified = true,
+            dirty = true,
+            now = function() return 1000 end,
+            detect_book = function() return "B1" end,
+            is_online = function() return true end,
+            read_report = {
+                upload_position_async = function(_self, book_id, position)
+                    uploaded[#uploaded + 1] = { book_id = book_id, position = position }
+                    return true, "async"
+                end,
+            },
+            run_online = function(_label, cb)
+                scheduled[#scheduled + 1] = cb
+                return true
+            end,
+            scheduler = { scheduleIn = function() end },
+            notify = function() end,
+        }
+        obj._persist = function() end
+        return setmetatable(obj, { __index = PS }), scheduled, uploaded
+    end
+
+    it("runs the queued attempt after close changed generation and current book", function()
+        local obj, scheduled, uploaded = make_close_self()
+        obj:_upload_snapshot({ book_id = "B1", percent = 50 }, "document_close",
+            false, { detached = true })
+        assert.equals(1, #scheduled)
+        -- Exactly what on_close_document() does after enqueueing the upload.
+        obj.generation = obj.generation + 1
+        obj.current_book_id = nil
+        obj.detect_book = function() return nil end
+        scheduled[1]()
+        assert.equals(1, #uploaded)
+        assert.equals("B1", uploaded[1].book_id)
+        assert.equals(50, uploaded[1].position.percent)
+    end)
+
+    it("does not mark a newly opened book verified from a detached callback", function()
+        local obj, scheduled = make_close_self()
+        local on_complete
+        obj.read_report.upload_position_async = function(_self, _book_id, _position, _a, cb)
+            on_complete = cb
+            return true, "async"
+        end
+        obj:_upload_snapshot({ book_id = "B1", percent = 50 }, "document_close",
+            false, { detached = true })
+        obj.generation = obj.generation + 1
+        obj.current_book_id = "B2"
+        obj.detect_book = function() return "B2" end
+        obj.state = "idle"
+        obj.dirty = true
+        scheduled[1]()
+        assert.is_function(on_complete)
+        on_complete(true, {})
+        assert.equals("idle", obj.state, "new book state must not be overwritten")
+        assert.is_true(obj.dirty, "new book dirty flag must not be cleared")
+    end)
+end)
+
+-- BUG-09 / BUG-10 (2026-12-13 report)
+describe("ProgressSync constructor callbacks and reporting position (BUG-09/10)", function()
+    local function new_sync(overrides)
+        local opts = {
+            settings = { get = function() return {} end, set = function() end,
+                flush = function() end },
+            client = {}, scheduler = { scheduleIn = function() end,
+                unschedule = function() end },
+            read_report = {},
+            get_document = function() return {} end,
+            detect_book = function() return "B1" end,
+            get_book = function() return { book_id = "B1" } end,
+            get_chapters = function() return {} end,
+            get_file_context = function() return nil end,
+            run_online = function() return true end,
+            goto_fraction = function() end,
+            open_chapter = function() end,
+        }
+        for k, v in pairs(overrides or {}) do opts[k] = v end
+        return PS:new(opts)
+    end
+
+    it("stores refresh_chapters from real constructor options", function()
+        local called = false
+        local sync = new_sync({ refresh_chapters = function() called = true end })
+        assert.is_function(sync.refresh_chapters)
+        sync.refresh_chapters()
+        assert.is_true(called)
+    end)
+
+    it("returns a local position for reporting while remote is unverified", function()
+        local sync = new_sync()
+        sync.current_book_id = "B1"
+        sync.verified = false
+        sync.local_position = { book_id = "B1", percent = 44 }
+        sync.capture_local = function()
+            return { book_id = "B1", percent = 44 }, nil, nil
+        end
+        local pos, reason, applies = sync:position_for_report("B1")
+        assert.is_not_nil(pos)
+        assert.equals(44, pos.percent)
+        assert.equals("progress_unverified", reason)
+        assert.is_true(applies)
+    end)
+end)
+
+describe("ProgressSync process-wide upload single-flight (BUG-01)", function()
+    local store = {}
+    local fake_state = {
+        get = function(key) return store[key] end,
+        set = function(key, value) store[key] = value end,
+        clear = function(key) store[key] = nil end,
+    }
+    local saved_state
+    before_each(function()
+        saved_state = PS._global_state
+        PS._global_state = fake_state
+        store.read_report_background_owner = nil
+        store.weread_progress_upload_owner = nil
+    end)
+    teardown(function() PS._global_state = saved_state end)
+    local function make_self(clear_owner)
+        if clear_owner ~= false then
+            store.weread_progress_upload_owner = nil
+        end
+        local scheduled = {}
+        local obj = {
+            generation = 1, uploading = false, state = "verified",
+            current_book_id = "B1", verified = true, dirty = true,
+            now = function() return 1000 end,
+            detect_book = function() return "B1" end,
+            is_online = function() return true end,
+            read_report = {
+                upload_position_async = function() return true, "async" end,
+            },
+            run_online = function(_label, cb)
+                scheduled[#scheduled + 1] = cb
+                return true
+            end,
+            scheduler = { scheduleIn = function() end },
+            notify = function() end,
+            _persist = function() end,
+        }
+        return setmetatable(obj, { __index = PS }), scheduled
+    end
+
+    it("allows only one in-flight upload per account and book", function()
+        local obj, scheduled = make_self()
+        assert.is_true(obj:_upload_snapshot({ book_id = "B1", percent = 40 },
+            "document_close", false, { detached = true }))
+        assert.equals(1, #scheduled)
+        local second = make_self(false)
+        local ok = second:_upload_snapshot({ book_id = "B1", percent = 45 },
+            "manual", false)
+        assert.is_false(ok)
+        assert.equals(1, #scheduled, "second caller must not schedule another request")
+        -- Release the first owner; a later snapshot is then admitted.
+        scheduled[1]()
+        local third = make_self()
+        assert.is_true(third:_upload_snapshot({ book_id = "B1", percent = 50 },
+            "manual", false))
     end)
 end)

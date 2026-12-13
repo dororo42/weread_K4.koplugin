@@ -23,18 +23,89 @@ permissions:
   contents: write
 
 jobs:
+  # ENG-07 (2026-12-13): a tag must not publish assets until the SAME SHA
+  # passes the full test gates in this workflow. CI on main is good evidence,
+  # but a tag build is a separate supply-chain entry point.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: leafo/gh-actions-lua@35bcb06abec04ec87df82e08caa84d545348536e # v10
+        with:
+          luaVersion: "5.1"
+      - uses: leafo/gh-actions-luarocks@4c082a5fad45388feaeb0798dbd82dbd7dc65bca # v5
+      - name: Install test runtime
+        run: |
+          luarocks install busted
+          luarocks install luacheck
+          luarocks install luasocket
+          luarocks install luajson
+      - name: Syntax + unit tests + gates
+        run: |
+          git ls-files -z '*.lua' | xargs -0 luac -p
+          busted spec
+          python3 tools/check_module_map.py
+          python3 tools/check_version_sync.py
+          set -o pipefail
+          luacheck weread spec tools main.lua _meta.lua | tee luacheck_output.txt
+          grep -q "Total: 0 warnings / 0 errors" luacheck_output.txt
+      - name: build_commit ancestor (F-07)
+        run: |
+          BC=$(grep -o 'build_commit = "[0-9a-f]*"' main.lua | cut -d'"' -f2)
+          git fetch --unshallow --quiet || true
+          git merge-base --is-ancestor "$BC" HEAD
+
   release:
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
+      - name: Assert tag/version alignment
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          test -n "$REF_NAME"
+          V=$(grep -o 'version = "[^"]*"' _meta.lua | cut -d'"' -f2)
+          case "$V" in
+            *-"$REF_NAME") ;;
+            *) echo "::error::tag $REF_NAME does not match version $V"; exit 1 ;;
+          esac
+
       - name: Build release package (zip + sha256)
         run: bash tools/build_release.sh
 
       - name: Verify checksum
         run: sha256sum -c weread_K4.koplugin-v*.zip.sha256
+
+      # ENG-07: independently inspect the built archive. sha256sum only
+      # proves the checksum file matches this zip; it does not prove the
+      # archive has the required top-level dir, runtime manifest and version.
+      - name: Verify package structure and embedded version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ZIP=$(ls weread_K4.koplugin-v*.zip)
+          unzip -Z1 "$ZIP" | grep -q '^weread_K4.koplugin/_meta.lua$'
+          unzip -Z1 "$ZIP" | grep -q '^weread_K4.koplugin/main.lua$'
+          unzip -Z1 "$ZIP" | grep -q '^weread_K4.koplugin/weread/lib/client.lua$'
+          unzip -Z1 "$ZIP" | grep -q '^weread_K4.koplugin/ChangeLog.md$'
+          if unzip -Z1 "$ZIP" | grep -q 'libk4tls.so'; then
+            echo "::error::release package must be LuaSec-only"
+            exit 1
+          fi
+          EMBEDDED=$(unzip -p "$ZIP" weread_K4.koplugin/_meta.lua \
+            | grep -o 'version = "[^"]*"' | cut -d'"' -f2)
+          case "$EMBEDDED" in
+            *-"$REF_NAME") ;;
+            *) echo "::error::package version $EMBEDDED does not match tag $REF_NAME"; exit 1 ;;
+          esac
+          unzip -t "$ZIP" >/dev/null
 
       # Release notes mirror the matching ChangeLog.md section, so every
       # release (historical and new) uses the same concise Added/Changed/

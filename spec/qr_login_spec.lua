@@ -483,3 +483,93 @@ describe("QRLogin defers dialog rendering (upstream #201)", function()
         assert.equals(0, #ui_calls.hints)
     end)
 end)
+
+-- BUG-15 (2026-12-13): real Client raises on terminal transport failure.
+-- Simulate the throw contract instead of the return-shape stub above.
+describe("QRLogin real Client exception contract (BUG-15)", function()
+    before_each(reset_ui_calls)
+
+    for _, err in ipairs({ "closed", "connection reset", "connection refused",
+        "broken pipe" }) do
+        it("keeps polling on thrown '" .. err .. "'", function()
+            local obj = new_modal_login()
+            obj:_show_qr("UID-1", 1)
+            flush_qr_show()
+            obj._request_json = function() error(err, 0) end
+            local before = #ui_calls.scheduled
+            obj:_poll("UID-1", 1)
+            assert.equals(1, obj.generation)
+            assert.equals(0, #ui_calls.closed)
+            assert.equals(0, #ui_calls.infos)
+            assert.equals(before + 1, #ui_calls.scheduled)
+        end)
+    end
+
+    it("still fails on a non-transport exception", function()
+        local obj = new_modal_login()
+        obj:_show_qr("UID-1", 1)
+        flush_qr_show()
+        obj._request_json = function() error("json decode exploded", 0) end
+        obj:_poll("UID-1", 1)
+        assert.equals(2, obj.generation)
+        assert.equals(1, #ui_calls.infos)
+    end)
+end)
+
+-- BUG-15 request budget: timer ticks are not HTTP requests.
+describe("QRLogin request budget (BUG-15)", function()
+    before_each(reset_ui_calls)
+
+    it("defers the next tick on a pacing wait without cancelling login", function()
+        local obj = new_modal_login()
+        obj:_show_qr("UID-1", 1)
+        flush_qr_show()
+        obj._request_json = function() error("weread_pacing_wait:15:login", 0) end
+        local before = #ui_calls.scheduled
+        obj:_poll("UID-1", 1)
+        assert.equals(1, obj.generation)
+        assert.equals(0, #ui_calls.closed)
+        assert.equals(before + 1, #ui_calls.scheduled)
+        local entry = ui_calls.schedules[#ui_calls.schedules]
+        assert.equals(15, entry.seconds)
+    end)
+
+    it("does not issue a request while another poll is in flight", function()
+        local obj = new_modal_login()
+        obj:_show_qr("UID-1", 1)
+        flush_qr_show()
+        local requests = 0
+        obj._request_json = function()
+            requests = requests + 1
+            return { transport_pending = true }
+        end
+        obj._poll_in_flight = true
+        local before = #ui_calls.scheduled
+        obj:_poll("UID-1", 1)
+        assert.equals(0, requests)
+        assert.equals(before, #ui_calls.scheduled)
+    end)
+end)
+
+-- V2 §7.4: first login entry must disclose the third-party-plugin risk.
+describe("QRLogin risk notice (release checklist)", function()
+    before_each(reset_ui_calls)
+
+    it("shows a one-time transient risk notice before any network request", function()
+        local notices = {}
+        local obj = setmetatable({
+            host = {
+                isNetworkOnline = function() return false end,
+                showOffline = function() end,
+                showTransientInfo = function(_, text, timeout)
+                    notices[#notices + 1] = { text = text, timeout = timeout }
+                end,
+            },
+        }, { __index = QRLogin })
+        obj:start()
+        obj:start()
+        assert.equals(1, #notices)
+        assert.is_not_nil(notices[1].text:find("account suspension", 1, true))
+        assert.equals(6, notices[1].timeout)
+    end)
+end)

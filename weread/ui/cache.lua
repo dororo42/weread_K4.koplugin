@@ -45,57 +45,98 @@ end
 -- cached_file/cache_dir to a path that does not exist (verified by
 -- experiment: pcall(os.rename, missing, x) → (true, nil, "No such file or
 -- directory")). Check os.rename's own return value instead.
-local function move_dir(src, dst)
-    local ok_call, renamed, rename_err = pcall(os.rename, src, dst)
-    if ok_call and renamed then return true end
-    -- os.rename fails across filesystems; fall back to copy+delete
-    local lfs = require("libs/libkoreader-lfs")
-    -- Try using lfs for a recursive copy if available, otherwise
-    -- fall back to a simple approach: create dst, move contents, remove src
-    PluginUtil.mkdirs(dst)
+local MOVE_CHUNK_SIZE = 64 * 1024
+
+-- BUG-14 / OPT-03: recursive copy with chunked reads (no whole-EPUB Lua
+-- string), full error propagation and no silent success. Sources are kept
+-- until every destination file has been verified; only then are they
+-- removed. The caller changes the cache index ONLY on true.
+local function copy_tree(src, dst, lfs)
     local ok, iter, dir_obj = pcall(lfs.dir, src)
-    if not ok then return false, rename_err or "rename failed" end
+    if not ok or type(iter) ~= "function" then
+        return false, "cannot enumerate " .. tostring(src)
+    end
+    if not PluginUtil.mkdirs(dst) then
+        return false, "cannot create " .. tostring(dst)
+    end
+    local copied = {}
     for entry in iter, dir_obj do
         if entry ~= "." and entry ~= ".." then
             local child_src = src .. "/" .. entry
             local child_dst = dst .. "/" .. entry
             local attr = lfs.attributes(child_src)
             if attr and attr.mode == "directory" then
-                move_dir(child_src, child_dst)
+                local ok_child, err_child = copy_tree(child_src, child_dst, lfs)
+                if not ok_child then
+                    return false, err_child
+                end
+                copied[#copied + 1] = child_src
             else
-                -- H-2 fix: only remove the source after the destination is
-                -- verified on disk. Previously os.remove ran unconditionally,
-                -- so a failed read/write (nil handle, disk full) would lose
-                -- the cached book file permanently.
                 local fin = io.open(child_src, "rb")
-                if fin then
-                    local data = fin:read("*a")
-                    local src_size = #data
+                if not fin then
+                    return false, "cannot read " .. tostring(child_src)
+                end
+                local src_size = lfs.attributes(child_src, "size") or 0
+                local fout = io.open(child_dst, "wb")
+                if not fout then
                     fin:close()
-                    local fout = io.open(child_dst, "wb")
-                    if fout then
-                        local write_ok = fout:write(data)
-                        local close_ok = fout:close()
-                        if write_ok and close_ok then
-                            local dst_attr = lfs.attributes(child_dst)
-                            if dst_attr and (src_size == 0 or (dst_attr.size or 0) == src_size) then
-                                os.remove(child_src)
-                            else
-                                os.remove(child_dst)
-                            end
-                        else
-                            os.remove(child_dst)
-                        end
+                    return false, "cannot write " .. tostring(child_dst)
+                end
+                local written = 0
+                while true do
+                    local chunk = fin:read(MOVE_CHUNK_SIZE)
+                    if not chunk then break end
+                    written = written + #chunk
+                    if not fout:write(chunk) then
+                        fin:close()
+                        fout:close()
+                        os.remove(child_dst)
+                        return false, "write failed for " .. tostring(child_dst)
                     end
                 end
+                local flush_ok = fout:flush()
+                local close_ok = fout:close()
+                fin:close()
+                local dst_attr = lfs.attributes(child_dst)
+                if not flush_ok or not close_ok or not dst_attr
+                    or (dst_attr.size or 0) ~= src_size or written ~= src_size then
+                    os.remove(child_dst)
+                    return false, "size mismatch for " .. tostring(child_dst)
+                end
+                copied[#copied + 1] = child_src
             end
         end
     end
-    lfs.rmdir(src)
+    return true, nil, copied
+end
+
+local function move_dir(src, dst)
+    local ok_call, renamed, rename_err = pcall(os.rename, src, dst)
+    if ok_call and renamed then return true end
+    local lfs = require("libs/libkoreader-lfs")
+    local ok_copy, copy_err, copied = copy_tree(src, dst, lfs)
+    if not ok_copy then
+        -- Keep the original rename diagnostic when the fallback could not
+        -- even enumerate the source (F-11 spec asserts "cross-device link").
+        if rename_err and copy_err == "cannot enumerate " .. tostring(src) then
+            return false, rename_err
+        end
+        return false, copy_err or rename_err or "rename failed"
+    end
+    -- Source removal happens only after ALL destinations verified.
+    for i = #copied, 1, -1 do
+        if not os.remove(copied[i]) then
+            return false, "cannot remove source " .. tostring(copied[i])
+        end
+    end
+    if not lfs.rmdir(src) then
+        return false, "cannot remove source directory " .. tostring(src)
+    end
     return true
 end
--- Test-visible export (F-11 regression): the pcall(os.rename) success check.
+-- Test-visible exports (F-11 + BUG-14 regression).
 M.move_dir = move_dir
+M._copy_tree = copy_tree
 
 function M:setMPImageDownload(enabled)
     local cache = self.settings:get("cache")

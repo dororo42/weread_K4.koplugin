@@ -43,6 +43,31 @@ The following supersedes the heartbeat default and unconfirmed-window handling d
 - 加固：单次认证失败（-2012 / 续期过期）不再立即显示「需重新登录」；只有连续两次认证类失败才 latch 提示，期间失败窗口仍按既有策略丢弃，成功或非认证失败会重置确认计数。续期拒绝日志现在区分「没有 Set-Cookie」与「短 skey（含字符数）」，便于真机分辨瞬时抖动与真实会话失效。
   Hardening: a single auth-shaped failure (-2012 / expired renewal) no longer shows the "re-login required" hint immediately; the hint is latched only after two consecutive auth-shaped failures, while failed windows are still discarded, and a success or non-auth failure resets the confirmation streak. Renewal rejection logs now distinguish "no Set-Cookie header" from a short `wr_skey` (including its length), so device logs can tell a transient glitch from a truly dead session.
 
+### 补充 / Addendum（2026-12-13，随 v9.15 条目补充，不单独发版 / folded into this entry, no separate release）
+
+以下为 2026-12-13 审查报告的确认问题修复；版本仍为 v9.15，未出包。
+The following fixes address confirmed findings in the 2026-12-13 audit report; the version stays v9.15 and no package was produced.
+
+- 关闭文档时的进度上传改为独立快照任务：不再被关闭流程递增的代次取消，上传结果只写回原书记录，不会把新打开的书误标为已验证。
+  Document-close progress upload now uses a detached snapshot: it is no longer cancelled by the generation bump during teardown, and its result only updates the original book, never marking a newly opened book verified.
+- EPUB 组装前置校验加强：spool 资产路径规范化为相对路径；正文和图片读取失败或为空时直接失败，不再写入空内容；发布前校验必需文件与内容引用，损坏章节不会覆盖旧缓存。
+  EPUB assembly is now fail-closed: spooled asset paths are normalized to canonical relative paths; missing/empty chapter bodies or assets abort publishing; required entries and references are checked before the atomic rename.
+- 断点续传改为“验证通过后一次提交”：资产元数据缺失、非法或资产文件缺失的章节不会被当作已完成；章节选择按 UID 幂等，写元数据失败不会留下半提交状态。
+  Resume now commits a chapter only after body and asset metadata fully validate; corrupt or missing asset metadata no longer yields a missing-images EPUB; chapter selection is UID-idempotent.
+- 凭据与 Cookie：合并器与凭据文件共用一套名称/值白名单；辅助 Cookie 不再使整份凭据失效，关键 `wr_*` 值损坏仍整份拒绝；满 32 键时仍可更新已有键；回退写路径检查 chmod 与最终权限；登出会返回磁盘清除失败。
+  Cookie and credential storage share one whitelist; auxiliary cookies no longer invalidate the whole credential file while malformed critical `wr_*` values still fail closed; updating an existing key works at the 32-key cap; fallback writes verify chmod and final mode; logout reports disk-clear failures.
+- 生命周期：宿主注入的翻页避让与目录恢复回调现在真正保存在构造器中；30 秒内同书重开仍跳过远端拉取，但本地位置可用于阅读时长上报；手动后台上报使用进程级唯一 owner，新实例接管时取消旧定时器。
+  Host-injected page-turn and catalog-recovery callbacks are retained by constructors; same-book reopen within 30s still skips the remote pull but supplies a local position for reporting; manual background reporting uses one process-wide owner and cancels the previous timer on takeover.
+- 下载、缓存与传输：下载异常无条件收尾；缓存跨文件系统迁移分块复制并传播所有 IO/子目录错误，失败不切换索引；行内图片缓存只保存完整资产且写盘成功后才建立；真实 Client 抛出的 closed/reset 等瞬态错误继续 QR 轮询；写请求默认不重试，续期显式关闭重试；传输日志去除 URL 查询串。
+  Download errors always clean up; cache migration uses chunked copy with full error propagation and never switches the index on failure; inline-image cache stores complete assets only after a successful write; real Client transport exceptions keep QR polling for transient errors; write requests no longer retry by default (renewal explicitly disabled); transport logs strip URL query strings.
+- 工程与性能：文本/JSON 响应启用默认 mid-body 上限；缓存扫描修复作者和章节路径时纳入统一变更判定；SQLite 单行 JSON 损坏返回不完整而非部分结果；登录端点按 `login` scope 节流；报文构造器不修改调用方 options；发布 workflow 绑定同 SHA 测试、tag/版本/包内容验收并固定第三方 action SHA；Base64 解码的交换阶段改为字节表分块重建，输出保持不变。
+  Default mid-body caps apply to text/JSON responses; cache scan includes author/chapter-path repairs in the shared change decision; SQLite returns incomplete on corrupt rows; login endpoints use the `login` pacing scope; payload builders no longer mutate caller options; release workflow requires same-SHA tests and validates tag/version/package contents with pinned action SHAs; Base64 swap staging uses byte tables with chunked rebuild and unchanged output.
+
+- 发布验收补齐：关闭上传在进程内按账号+书籍单飞，EPUB 发布前独立解析 ZIP 中央目录并核对 OPF manifest/spine 引用，续传首批扫描纳入统一异常收尾，QR 轮询区分调度 tick 与实际请求并在 pacing 冷却期不发包。
+  Release-gate closure: close uploads are process-wide single-flight per account+book; EPUB publishing parses the ZIP central directory independently and validates OPF manifest/spine references; the first resume-scan batch shares the guarded error path; QR polling separates timer ticks from HTTP requests and sends nothing during pacing cooldowns.
+- 文本响应改为端点级预算（login/report/content/mp/default）；Base64 交换阶段在 LuaJIT 使用单个 FFI 缓冲区、纯 Lua 5.1 回退字节表；首次登录显示一次性第三方插件账号风险提示。
+  Text responses use endpoint-scaled budgets (login/report/content/mp/default); Base64 swap staging uses one FFI buffer on LuaJIT with a pure Lua 5.1 byte-table fallback; first login shows a one-time third-party-plugin account risk notice.
+
 ## [v9.14] - 2026-12-02
 
 ### Fixed / 修复

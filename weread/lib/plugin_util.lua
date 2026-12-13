@@ -63,6 +63,15 @@ function PluginUtil.log_error(err)
     return text
 end
 
+-- BUG-17 (2026-12-13): one canonical URL scrubber for logs and UI. Keep
+-- scheme/host/path for diagnosis but drop query/fragment entirely (QR uid,
+-- otp, future tokens). Also handles errors that embed a URL mid-string.
+function PluginUtil.safe_url(text)
+    return (tostring(text or ""):gsub("https?://%S+", function(url)
+        return (url:gsub("[?#].*$", ""))
+    end))
+end
+
 function PluginUtil.display_error(err)
     local text = tostring(err)
     text = text:match("^[^\r\n]+") or text

@@ -173,19 +173,26 @@ function LibraryDB:getShelf()
     -- other method — a corrupted WAL / flash read error must degrade to
     -- "shelf unavailable" (network fallback), not escape into the UI.
     local read_ok = false
+    local payload_complete = true
     if ok and stmt then
         read_ok = pcall(function()
             local row = stmt:reset():step()
             while row do
                 local book = decode(row[1])
-                if book then books[#books + 1] = book end
+                if book then
+                    books[#books + 1] = book
+                else
+                    -- ENG-03: a corrupted single row must not masquerade as
+                    -- a complete shelf. Callers fall back to file/network.
+                    payload_complete = false
+                end
                 row = stmt:step()
             end
         end)
     end
     close_statement(stmt)
     pcall(function() db:close() end)
-    return (ok and read_ok) and books or nil
+    return (ok and read_ok and payload_complete) and books or nil
 end
 
 function LibraryDB:putBook(book)
@@ -275,6 +282,7 @@ function LibraryDB:getChapters(book_id)
     if not db then return nil end
     local chapters = {}
     local stmt
+    local payload_complete = true
     local ok = pcall(function()
         stmt = db:prepare([[
             SELECT payload FROM chapters WHERE book_id=? ORDER BY position
@@ -282,13 +290,18 @@ function LibraryDB:getChapters(book_id)
         local row = stmt:reset():bind(tostring(book_id)):step()
         while row do
             local chapter = decode(row[1])
-            if chapter then chapters[#chapters + 1] = chapter end
+            if chapter then
+                chapters[#chapters + 1] = chapter
+            else
+                -- ENG-03: partial catalogue is unsafe for position mapping.
+                payload_complete = false
+            end
             row = stmt:step()
         end
     end)
     close_statement(stmt)
     pcall(function() db:close() end)
-    return ok and #chapters > 0 and chapters or nil
+    return ok and payload_complete and #chapters > 0 and chapters or nil
 end
 
 return LibraryDB

@@ -248,11 +248,17 @@ local function read_position_payload(opts)
 end
 
 function WeRead.make_enter_read_payload(opts)
-    opts = opts or {}
+    -- ENG-05: do not mutate the caller's options table. The same table is
+    -- often reused for the following heartbeat; the old `opts.time_only=nil`
+    -- silently changed that later payload.
+    local local_opts = {}
+    for key, value in pairs(opts or {}) do
+        local_opts[key] = value
+    end
     -- Enter-read anchors the reading session: it must carry the position
     -- tuple even when a caller passes time_only through from a heartbeat.
-    opts.time_only = nil
-    local params = read_position_payload(opts)
+    local_opts.time_only = nil
+    local params = read_position_payload(local_opts)
     params.s = WeRead.sign(WeRead.sorted_query(params))
     return params
 end

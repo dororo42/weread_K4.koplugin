@@ -106,7 +106,27 @@ function Scan.scan_root(opts)
                         local cf_valid = dirname(cf) == dir and file_exists(fs, cf)
                         local needs_file = not is_mp and main_epub ~= nil and not cf_valid
                         local needs_title = not record.title or record.title == ""
-                        local changed = is_new or dir_changed or needs_file or needs_title
+                        -- ENG-02: repair-only scans (missing author or stale
+                        -- chapter paths) were computed INSIDE the actual
+                        -- branch, so a record with a valid directory/title
+                        -- never entered it and was never repaired. Include
+                        -- them in the shared change decision so dry-run and
+                        -- import agree.
+                        local needs_author = shelf_book.author ~= nil
+                            and shelf_book.author ~= "" and not record.author
+                        local needs_chapter_repair = false
+                        if type(record.cached_chapters) == "table" then
+                            for _uid, path in pairs(record.cached_chapters) do
+                                if not file_exists(fs, path) then
+                                    local name = type(path) == "string" and path:match("[^/]+$")
+                                    if name and file_exists(fs, dir .. "/" .. name) then
+                                        needs_chapter_repair = true
+                                    end
+                                end
+                            end
+                        end
+                        local changed = is_new or dir_changed or needs_file
+                            or needs_title or needs_author or needs_chapter_repair
                         if opts.dry_run then
                             if changed then
                                 if is_new then

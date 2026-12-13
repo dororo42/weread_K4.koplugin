@@ -260,3 +260,34 @@ describe("move_dir rename fallback (F-11)", function()
         assert.is_true(CacheUI.move_dir("/mem/src", "/mem/dst"))
     end)
 end)
+
+-- BUG-14 / OPT-03: chunked copy propagates recursive read failures.
+describe("CacheUI.copy_tree failure propagation (BUG-14)", function()
+    it("returns the concrete read error instead of reporting success", function()
+        local saved_mkdirs = PluginUtil.mkdirs
+        local saved_open = io.open
+        PluginUtil.mkdirs = function() return true end
+        rawset(io, "open", function(path, mode)
+            if path == "/mem/src/broken" and mode == "rb" then return nil end
+            return saved_open(path, mode)
+        end)
+        local lfs = {
+            dir = function(path)
+                if path ~= "/mem/src" then return function() return nil end end
+                local emitted = false
+                return function()
+                    if emitted then return nil end
+                    emitted = true
+                    return "broken"
+                end
+            end,
+            attributes = function() return { mode = "file", size = 0 } end,
+        }
+        local ok, err = CacheUI._copy_tree("/mem/src", "/mem/dst", lfs)
+        rawset(io, "open", saved_open)
+        PluginUtil.mkdirs = saved_mkdirs
+        assert.is_false(ok)
+        assert.is_not_nil(err)
+        assert.is_not_nil(err:find("cannot read", 1, true))
+    end)
+end)

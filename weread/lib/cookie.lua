@@ -1,5 +1,24 @@
 local Cookie = {}
 
+-- BUG-05 (2026-12-13): the merge layer and the credential file must share
+-- ONE whitelist. Previously merge_set_cookie accepted these three auxiliary
+-- keys while credential_store.sanitize() rejected everything except wr_*,
+-- so one ordinary ptcz/RK/pgv_pvid cookie invalidated the WHOLE restored
+-- credential set after restart.
+local AUXILIARY_NAMES = { ptcz = true, RK = true, pgv_pvid = true }
+
+function Cookie.is_allowed_name(name)
+    if type(name) ~= "string" then
+        return false
+    end
+    return name:match("^wr_[%w_]+$") ~= nil or AUXILIARY_NAMES[name] == true
+end
+
+function Cookie.is_valid_value(value)
+    return type(value) == "string" and #value <= 4096
+        and value:find("[%c;]") == nil
+end
+
 function Cookie.to_header(cookies)
     local parts = {}
     for key, value in pairs(cookies or {}) do
@@ -35,22 +54,22 @@ function Cookie.merge_set_cookie(cookies, set_cookie)
         end
         return cookies
     end
-    local allowed = {
-        ptcz = true,
-        RK = true,
-        pgv_pvid = true,
-    }
     for name, value in set_cookie:gmatch("([%w_]+)=([^;,\r\n]*)") do
-        if name:match("^wr_") or allowed[name] then
+        if Cookie.is_allowed_name(name) and Cookie.is_valid_value(value or "") then
             if value == "" then
                 cookies[name] = nil
             else
-                -- Enforce cookie count and value size limits (L-6 fix)
-                local count = 0
-                for _ in pairs(cookies) do count = count + 1 end
-                if count < 32 and #value <= 4096 then
-                    cookies[name] = value
+                -- BUG-06: the 32-key cap applies to NEW keys only. Rejecting
+                -- an update to an existing key broke wr_skey rotation once
+                -- the jar was full (symptom: renewal succeeds, session dies).
+                if cookies[name] == nil then
+                    local count = 0
+                    for _ in pairs(cookies) do count = count + 1 end
+                    if count >= 32 then
+                        break
+                    end
                 end
+                cookies[name] = value
             end
         end
     end

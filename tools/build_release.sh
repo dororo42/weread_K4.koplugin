@@ -16,6 +16,10 @@ cd "$(git rev-parse --show-toplevel)"
 
 version=$(grep -o 'version = "[^"]*"' _meta.lua | cut -d'"' -f2)
 suffix=${version##*-}            # "0.6.0-k4-v8.1" -> "v8.1"
+if [ -n "${GITHUB_REF_NAME:-}" ] && [ "$suffix" != "$GITHUB_REF_NAME" ]; then
+    echo "error: tag ${GITHUB_REF_NAME} != version suffix ${suffix}" >&2
+    exit 1
+fi
 out="weread_K4.koplugin-${suffix}.zip"
 
 # 2026-11-08 audit: git archive HEAD silently omits uncommitted fixes, and a

@@ -618,3 +618,46 @@ describe("Downloader catalog preservation (F-18)", function()
         assert.equals(3, #books_table.B1.chapters)
     end)
 end)
+
+-- BUG-04 (2026-12-13): a resume chapter with missing asset metadata must be
+-- rejected instead of being committed as a completed image-less chapter.
+describe("Downloader resume asset metadata integrity (BUG-04)", function()
+    teardown(__CLEAR)
+
+    before_each(function()
+        for key in pairs(memfs) do memfs[key] = nil end
+        progress_store = {}
+        progress_seq = 0
+        fetch_calls = 0
+        cancel_after_uid = nil
+        dl_ref = nil
+        _G.__SPEC_DIALOGS = nil
+        patch_content_for_memfs()
+    end)
+
+    it("does not commit a chapter whose asset metadata file is missing", function()
+        dl_ref = new_downloader()
+        cancel_after_uid = "u2"
+        dl_ref:start(BOOK, CHAPTERS, "book", { on_complete = function() end })
+        memfs[spool_assets_meta_path("u1")] = nil
+        local fetched_before = fetch_calls
+
+        local books_table
+        dl_ref, books_table = new_downloader()
+        cancel_after_uid = nil
+        local completed
+        local started = dl_ref:start(BOOK, CHAPTERS, "book", {
+            on_complete = function(ok, value) completed = { ok, value } end,
+        })
+        assert.is_true(started)
+        local dialogs = _G.__SPEC_DIALOGS or {}
+        assert.equals(1, #dialogs)
+        dialogs[1].ok_callback()
+        assert.is_true(completed[1])
+        -- u1 did not enter the publish list; u2 resumed, u3 was fetched once.
+        -- The rejected chapter is fetched again (u1) together with the
+        -- genuinely missing u3; the final catalogue has no duplicate UID.
+        assert.equals(2, fetch_calls - fetched_before)
+        assert.equals(3, #books_table.B1.chapters)
+    end)
+end)

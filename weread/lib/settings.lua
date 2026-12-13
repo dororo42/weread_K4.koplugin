@@ -141,8 +141,16 @@ local function clear_credentials(obj)
         obj.credentials.account = deepcopy(defaults.account)
     end
     if obj.use_cred_file and obj.cred_store then
-        obj.cred_store:save(obj.credentials)
+        local ok, err = obj.cred_store:save(obj.credentials)
+        if not ok then
+            -- BUG-08: in-memory credentials are cleared, but the on-disk
+            -- copy survived. Callers must not claim a complete logout.
+            obj.credential_clear_error = err or "credential file save failed"
+            return false, obj.credential_clear_error
+        end
     end
+    obj.credential_clear_error = nil
+    return true
 end
 
 local function log_warn(...)
@@ -640,12 +648,17 @@ function Settings:set_download_dir(path)
 end
 
 function Settings:reset_account()
+    local ok, err = true, nil
     if self.use_cred_file then
-        clear_credentials(self)
+        ok, err = clear_credentials(self)
     else
         clear_auth_store(self.store)
     end
     self:flush()
+    if not ok then
+        log_warn("account cleared in memory but credential file save failed:", err)
+    end
+    return ok, err
 end
 
 -- B5 (upstream 317ade4 borrow): persist a device fingerprint once — 4 bytes

@@ -160,3 +160,32 @@ describe("Content.download_remote_images allowlist enforcement", function()
         assert.is_not_nil(out:find('src="https://tracker%.example/pixel%.png"'))
     end)
 end)
+
+-- BUG-12 (2026-12-13): a cache hit is a full asset descriptor and is added
+-- to the CURRENT assembly instead of leaving a dangling local src.
+describe("Content.download_remote_images cache descriptor (BUG-12)", function()
+    teardown(__CLEAR)
+
+    it("reuses cached data and still emits an asset for the second assembly", function()
+        local fetches = 0
+        local client = {
+            get_binary = function()
+                fetches = fetches + 1
+                return PNG
+            end,
+        }
+        local body = '<p><img src="https://res.weread.qq.com/wrepub/shared.png"/></p>'
+        local used_names = {}
+        local first_out, first_assets = Content.download_remote_images(
+            client, nil, nil, body, used_names, nil)
+        assert.is_not_nil(first_out)
+        local second_out, second_assets = Content.download_remote_images(
+            client, nil, nil, body, used_names, nil)
+        assert.equals(1, fetches)
+        assert.equals(1, #first_assets)
+        assert.equals(1, #second_assets)
+        assert.equals(PNG, second_assets[1].data)
+        assert.equals(first_assets[1].href, second_assets[1].href)
+        assert.is_not_nil(second_out:find('src="../images/shared.png"', 1, true))
+    end)
+end)

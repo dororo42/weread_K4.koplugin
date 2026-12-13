@@ -16,10 +16,11 @@
 --     signals failure by RETURNING nil, so the return value is checked.
 --
 -- Runtime notes:
---   * On device (LuaJIT) ffi is always present and the 0600 guarantee is
---     structural. Under plain Lua 5.1 (busted/CI) the module falls back to
---     io.open + chmod so the exact same code path stays testable; that
---     fallback is never reached on device.
+--   * LuaJIT with the probed FFI symbols uses the structural 0600 path.
+--   * Plain Lua 5.1 (busted/CI) AND KOReader builds whose ffi/posix_h lacks
+--     one of the probed declarations (observed on K4: O_EXCL) use the
+--     io.open + chmod fallback. BUG-07 checks chmod status and final mode
+--     before rename in that path; it still cannot provide FFI-level fsync.
 --   * Format is a deliberately flat, escape-based line format instead of
 --     JSON: zero runtime dependencies (identical behaviour on device and in
 --     tests), no load()/eval anywhere, and the payload shape is a known flat
@@ -34,6 +35,25 @@ if ok_ffi then
     pcall(require, "ffi/posix_h")
 end
 local ok_logger, logger = pcall(require, "weread.lib.logger")
+local ok_cookie, Cookie = pcall(require, "weread.lib.cookie")
+if not ok_cookie then
+    Cookie = nil
+end
+
+local function cookie_name_allowed(name)
+    if Cookie and type(Cookie.is_allowed_name) == "function" then
+        return Cookie.is_allowed_name(name)
+    end
+    return type(name) == "string" and name:match("^wr_[%w_]+$") ~= nil
+end
+
+local function cookie_value_valid(value)
+    if Cookie and type(Cookie.is_valid_value) == "function" then
+        return Cookie.is_valid_value(value)
+    end
+    return type(value) == "string" and #value <= 4096
+        and value:find("[%c;]") == nil
+end
 
 local CredentialStore = {}
 CredentialStore.__index = CredentialStore
@@ -146,12 +166,19 @@ local function sanitize(data)
     end
     local clean_cookies = {}
     for name, value in pairs(cookies) do
-        if type(name) ~= "string" or not name:match("^wr_[%w_]+$")
-            or type(value) ~= "string" or #value > VALUE_LIMIT
-            or value:find("[;\r\n]") then
+        -- BUG-05: unknown/auxiliary names are ignored with a warning rather
+        -- than invalidating the entire credential file. Critical wr_* values
+        -- that are malformed still reject the whole payload (safe failure).
+        if cookie_name_allowed(name) and cookie_value_valid(value)
+            and #value <= VALUE_LIMIT then
+            clean_cookies[name] = value
+        elseif type(name) == "string" and name:match("^wr_") then
+            -- A malformed critical wr_* session field must fail closed; only
+            -- unknown auxiliary cookies are ignored.
             return nil
+        else
+            log_warn("credential_store: ignoring invalid cookie name/value:", tostring(name))
         end
-        clean_cookies[name] = value
     end
     out.cookies = clean_cookies
     local account = data.account
@@ -299,13 +326,31 @@ function CredentialStore:save(data)
         if not fh then
             return nil, "open failed"
         end
-        local write_ok = fh:write(encoded)
+        local write_ok = fh:flush() and fh:write(encoded)
+        local flush_ok = fh:flush()
         local close_ok = fh:close()
-        if not write_ok or not close_ok then
+        if not write_ok or not flush_ok or not close_ok then
             os.remove(tmp)
             return nil, "write failed"
         end
-        os.execute(string.format("chmod 600 %q", tmp))
+        -- BUG-07: this branch is reachable on real KOReader (missing O_EXCL
+        -- declaration), so chmod is NOT best-effort. Check the command's exit
+        -- status and the resulting mode before allowing the atomic rename.
+        local chmod_ok = os.execute(string.format("chmod 600 %q", tmp))
+        if not chmod_ok then
+            os.remove(tmp)
+            return nil, "chmod 600 failed"
+        end
+        local mode
+        local stat_handle = io.popen(string.format("stat -c %%a %q", tmp))
+        if stat_handle then
+            mode = stat_handle:read("*l")
+            stat_handle:close()
+        end
+        if not mode or mode:gsub("%s+$", "") ~= "600" then
+            os.remove(tmp)
+            return nil, "credential file mode is not 0600"
+        end
     end
     -- F-11 lesson: os.rename signals failure by RETURNING nil — check it.
     local renamed = os.rename(tmp, self.path)

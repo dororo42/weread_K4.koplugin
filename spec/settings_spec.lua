@@ -536,3 +536,23 @@ describe("Request pacing defaults", function()
         assert.equals(true, pacing.enabled)
     end)
 end)
+
+-- BUG-08 (2026-12-13): a failed disk clear must not be reported as success.
+describe("Settings.reset_account credential save failure (BUG-08)", function()
+    local function fresh(store_seed)
+        _G.__TEST_STORES = { ["/tmp/weread-test/settings/weread.lua"] = store_seed or {} }
+        _G.__TEST_DISK = {}
+        os.remove("/tmp/weread-test/settings/weread.credentials.lua")
+        return require("weread.lib.settings"):new()
+    end
+
+    it("returns false and preserves the error when credential persistence fails", function()
+        local settings = fresh({ auth_schema_version = 1, api_key = "wrk-x" })
+        settings.cred_store = {
+            save = function() return nil, "disk clear failed" end,
+        }
+        local ok, err = settings:reset_account()
+        assert.is_false(ok)
+        assert.equals("disk clear failed", err)
+    end)
+end)
