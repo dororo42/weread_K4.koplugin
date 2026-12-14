@@ -36,8 +36,10 @@ local M = {
     -- LADDER_SECONDS[1..n], then COOLDOWN_SECONDS.
     LADDER_SECONDS = { 15, 30, 60, 90 },
     COOLDOWN_SECONDS = 300,
-    -- Waits up to this are slept through inline; anything longer defers.
-    INLINE_SLEEP_MAX_SECONDS = 5,
+    -- 2026-12-14 code review: transport runs on the KOReader UI loop. Never
+    -- block it for cooldown-scale waits; 1s covers normal spacing+jitter
+    -- only, while 15/30/60/90/300s cooldowns are deferred.
+    INLINE_SLEEP_MAX_SECONDS = 1,
     -- Master switch (mirrors settings "pacing".enabled; menu-toggleable).
     enabled = true,
 }
@@ -49,7 +51,15 @@ local socket_ok, socket = pcall(require, "socket")
 -- honest, and sleep stays nil so nothing ever blocks.
 M.now = socket_ok and socket and socket.gettime or os.time
 M.sleep = socket_ok and socket and socket.sleep or nil
-M.random = math.random
+-- 2026-12-14: never reseed the process-wide math.random table (KOReader
+-- shares it). A module-local Park-Miller generator keeps jitter varied
+-- without perturbing other plugins.
+local rng_state = (os.time() % 2147483646) + 1
+local function local_random()
+    rng_state = (16807 * rng_state) % 2147483647
+    return rng_state / 2147483647
+end
+M.random = local_random
 
 local scopes = {}
 

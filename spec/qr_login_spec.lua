@@ -573,3 +573,19 @@ describe("QRLogin risk notice (release checklist)", function()
         assert.equals(6, notices[1].timeout)
     end)
 end)
+
+describe("QRLogin device identity does not reseed global random (review 2026-12-14)", function()
+    it("generates an id via the module-local PRNG", function()
+        local dir = "/tmp/weread-qr-device-id-test"
+        os.execute("rm -rf " .. dir .. " && mkdir -p " .. dir)
+        local saved = math.randomseed
+        local called = false
+        rawset(math, "randomseed", function() called = true end)
+        local id = QRLogin.get_device_identity({ data_dir = dir })
+        rawset(math, "randomseed", saved)
+        assert.is_table(id)
+        assert.is_true(type(id.id) == "string" and #id.id > 0)
+        assert.is_false(called)
+        os.execute("rm -rf " .. dir)
+    end)
+end)

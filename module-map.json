@@ -248,11 +248,6 @@
       ],
       "reason": "weread-only wraps and converged menu: menu assembly, exit broadcast and wrap idempotency are spec-covered; remaining page-event glue delegates to spec-covered modules."
     },
-    "weread/lib/k4tls.lua": {
-      "specs": [
-        "spec/k4tls_spec.lua"
-      ]
-    },
     "weread/lib/transport.lua": {
       "specs": [
         "spec/transport_spec.lua"

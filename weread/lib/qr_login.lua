@@ -20,6 +20,13 @@ local function _(text)
     return I18n.tr(text)
 end
 
+-- 2026-12-14: device labels must not reseed KOReader's shared math.random.
+local device_rng_state = (os.time() % 2147483646) + 1
+local function device_random_31()
+    device_rng_state = (16807 * device_rng_state) % 2147483647
+    return math.floor((device_rng_state / 2147483647) * 0x80000000)
+end
+
 local BASE_URL = "https://weread.qq.com"
 local SKILLS_PAGE_URL = BASE_URL .. "/r/weread-skills"
 local LOGIN_UID_URL = BASE_URL .. "/api/auth/getLoginUid"
@@ -72,11 +79,11 @@ function QRLogin.get_device_identity(settings)
             return { id = existing, name = "Kindle K4 - weread_K4" }
         end
     end
-    -- Math.random is enough for a non-security device label; seed from time.
-    math.randomseed(os.time())
+    -- Module-local PRNG: enough for a non-security device label and it does
+    -- not disturb KOReader's shared random state.
     local parts = {}
     for _i = 1, 4 do
-        parts[#parts + 1] = string.format("%08x", math.random(0, 0x7fffffff))
+        parts[#parts + 1] = string.format("%08x", device_random_31())
     end
     local device_id = table.concat(parts, "-")
     local wfh = io.open(file, "w")

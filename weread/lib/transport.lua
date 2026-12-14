@@ -11,9 +11,12 @@ local M = {
     last_reason = nil,
 }
 
-local k4tls_ok, k4tls = pcall(require, "weread.lib.k4tls")
 local http_ok, http = pcall(require, "socket.http")
 local Pacing = require("weread.lib.pacing")
+
+-- 2026-12-14 cleanup: mainline is LuaSec-only and the k4tls Lua binding is
+-- preserved on origin/k4tls-archived. Explicit legacy auto/k4tls values
+-- still resolve to LuaSec with a searchable reason instead of failing.
 
 function M.resolve()
     local chosen = M.backend
@@ -24,18 +27,14 @@ function M.resolve()
     if env and env ~= "" and not M.backend_explicit then
         chosen = env
     end
-    if chosen ~= "auto" and chosen ~= "k4tls" then
-        M.last_reason = "luasec"
-        return nil, "luasec"
+    if chosen == "k4tls" then
+        -- Legacy explicit selection: make the LuaSec fallback discoverable
+        -- in logs instead of silently pretending k4tls was available.
+        M.last_reason = "k4tls-unavailable-fallback"
+        return nil, M.last_reason
     end
-    if k4tls_ok and k4tls and k4tls.is_available() then
-        M.last_reason = "k4tls"
-        return k4tls, "k4tls"
-    end
-    -- 显式强制 k4tls 而库不可加载：保留回退行为，但给出可检索的原因，
-    -- 避免部署/翻闸验收把「库没装上」误当成正常 LuaSec 成功。
-    M.last_reason = chosen == "k4tls" and "k4tls-unavailable-fallback" or "luasec-fallback"
-    return nil, M.last_reason
+    M.last_reason = "luasec"
+    return nil, "luasec"
 end
 
 function M.request(req_opts)

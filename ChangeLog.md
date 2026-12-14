@@ -68,6 +68,15 @@ The following fixes address confirmed findings in the 2026-12-13 audit report; t
 - 文本响应改为端点级预算（login/report/content/mp/default）；Base64 交换阶段在 LuaJIT 使用单个 FFI 缓冲区、纯 Lua 5.1 回退字节表；首次登录显示一次性第三方插件账号风险提示。
   Text responses use endpoint-scaled budgets (login/report/content/mp/default); Base64 swap staging uses one FFI buffer on LuaJIT with a pure Lua 5.1 byte-table fallback; first login shows a one-time third-party-plugin account risk notice.
 
+### 补充 / Addendum（2026-12-14，随 v9.15 条目补充，不单独发版 / folded into this entry, no separate release）
+
+- 请求节流的内联等待上限从 5 秒收敛为 1 秒：仅正常 same-scope 间隔仍内联等待，15/30/60/90/300 秒冷却一律延后，避免 KOReader UI 线程被节流阻塞。
+  The pacing inline-sleep ceiling is reduced from 5s to 1s: only normal same-scope gaps sleep inline; 15/30/60/90/300s cooldowns are always deferred so the KOReader UI loop is not blocked.
+- 主线彻底清理归档的 k4tls Lua 绑定：删除 `weread/lib/k4tls.lua` 与其 spec、module-map 项和 dev 直连依赖；完整实现归档到 `origin/k4tls-archived`。主线仅支持 LuaSec，旧 `WEREAD_TLS_BACKEND=k4tls` 会回退 LuaSec 并记录可检索原因；发布包门禁同时拒绝 k4tls Lua 绑定与原生库。
+  Mainline removes the archived k4tls Lua binding, its spec, module-map entry and direct dev dependency; full implementation is preserved on `origin/k4tls-archived`. Mainline is LuaSec-only, legacy `WEREAD_TLS_BACKEND=k4tls` falls back with a searchable reason, and release gates reject both the Lua binding and native library.
+- 阅读时长调参收口为单一 `TUNING` 表，审计编号集中到一处说明；`main.lua` 初始化拆为五个阶段函数并移除全局 `math.randomseed`，pacing 与设备 ID 改用模块内局部 PRNG。
+  Read-report tuning values are consolidated into one `TUNING` table with audit references centralized; `main.lua` init is split into five stage functions, global `math.randomseed` is removed, and pacing/device IDs use module-local PRNGs.
+
 ## [v9.14] - 2026-12-02
 
 ### Fixed / 修复

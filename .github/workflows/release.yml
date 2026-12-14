@@ -95,8 +95,8 @@ jobs:
           unzip -Z1 "$ZIP" | grep -q '^weread_K4.koplugin/main.lua$'
           unzip -Z1 "$ZIP" | grep -q '^weread_K4.koplugin/weread/lib/client.lua$'
           unzip -Z1 "$ZIP" | grep -q '^weread_K4.koplugin/ChangeLog.md$'
-          if unzip -Z1 "$ZIP" | grep -q 'libk4tls.so'; then
-            echo "::error::release package must be LuaSec-only"
+          if unzip -Z1 "$ZIP" | grep -E -q '(libk4tls\.so|weread_K4\.koplugin/weread/lib/k4tls\.lua)'; then
+            echo "::error::release package must be LuaSec-only; k4tls lives on origin/k4tls-archived"
             exit 1
           fi
           EMBEDDED=$(unzip -p "$ZIP" weread_K4.koplugin/_meta.lua \

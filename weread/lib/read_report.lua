@@ -6,89 +6,65 @@ local GlobalState = require("weread.lib.global_state")
 
 local logger = require("weread.lib.logger").scoped("ReadReport")
 
-local DEFAULT_INTERVAL_SECONDS = 60
--- 60s default cadence with 0-1s of additive jitter in _schedule_next: fewer,
--- less uniform heartbeats than the 30s web-reader pace, while keeping every
--- window small enough for the server to honour the per-report `rt` value.
-local MIN_INTERVAL_SECONDS = 60
--- P0-2 (2026-08-26 翻页卡滞修复): page-turn deconfliction. A report tick
--- that lands while the user is turning pages blocks the UI loop (inline
--- LuaSocket + disk writes), which reads as page-turn stutter. When the last
--- page update was less than PAGE_DEFER_WINDOW_SECONDS ago, the tick is
--- postponed PAGE_DEFER_DELAY_SECONDS; after PAGE_DEFER_LIMIT consecutive
--- postponements (~30s of continuous page-turning) the tick runs anyway so
--- reading time keeps flowing (watermark semantics unchanged).
-local PAGE_DEFER_WINDOW_SECONDS = 2
-local PAGE_DEFER_DELAY_SECONDS = 5
-local PAGE_DEFER_LIMIT = 6
--- P0-3a (2026-08-26 翻页卡滞修复): weak-network timeout degradation.
--- client.lua's default per-request timeout is 8s (DEFAULT_TIMEOUT_SECONDS);
--- on a phone-hotspot cellular path (Kindle -> hotspot WiFi is fine, the
--- cellular leg stalls) a stalled tick can freeze the UI loop for seconds.
--- After FAILURE_DEGRADE_THRESHOLD consecutive report failures the report
--- request timeout drops to FAILURE_DEGRADE_TIMEOUT; one success restores
--- the default. Normal (fast) links never hit the threshold, so the degrade
--- only ever engages where the link is actually bad.
-local FAILURE_DEGRADE_THRESHOLD = 2
-local FAILURE_DEGRADE_TIMEOUT = 4
--- P0-1 (2026-09-05): second-level degrade. A failure streak this long means
--- the link is effectively dead; 2s caps the worst-case per-request freeze
--- even lower while the streak lasts (one success restores the default).
-local FAILURE_DEGRADE_DEEP_THRESHOLD = 5
-local FAILURE_DEGRADE_DEEP_TIMEOUT = 2
--- S-12 (2026-09-05): a sustained failure streak means the link is dead or
--- stalling; stretch the tick cadence to 120s so retries stop colliding with
--- page turns; each attempted window remains capped at 60 seconds.
-local WEAK_NETWORK_FAILURE_THRESHOLD = 4
-local WEAK_NETWORK_TICK_SECONDS = 120
--- P2-F (2026-09-18, crash-report E1): stop automatic retries after this
--- many consecutive failures of the paused classes (session/link problems
--- that no amount of blind retrying can fix). 6 failures ≈ 12 minutes at
--- the S-12 120s cadence — 2026-09-17 saw 42 failures ≈ 84 minutes with
--- zero user-visible signal. The streak is cleared by reset_failure_streak
--- (network recovery / re-login) or a fresh start().
-local FAILURE_STREAK_LIMIT = 6
--- Failure kinds that qualify for the breaker: everything session- or
--- link-shaped. Pure "server" rejections (context/token churn the next
--- ensure_context rebuild can fix) and internal kinds stay out.
-local FAILURE_STREAK_PAUSE_KINDS = {
-    transport = true,
-    auth = true,
-    authentication = true,
-    renewal_network = true,
-    renewal_expired = true,
+-- TUNING is the single source for cadence, degrade thresholds, circuit
+-- breaker limits and tick budgets. Historical audit IDs (P0-1/P0-2/S-12/
+-- P1-C/P2-F) are kept in ChangeLog.md; rationale belongs here, not beside
+-- every use site.
+local TUNING = {
+    DEFAULT_INTERVAL_SECONDS = 60,
+    MIN_INTERVAL_SECONDS = 60,
+    PAGE_DEFER_WINDOW_SECONDS = 2,
+    PAGE_DEFER_DELAY_SECONDS = 5,
+    PAGE_DEFER_LIMIT = 6,
+    FAILURE_DEGRADE_THRESHOLD = 2,
+    FAILURE_DEGRADE_TIMEOUT = 4,
+    FAILURE_DEGRADE_DEEP_THRESHOLD = 5,
+    FAILURE_DEGRADE_DEEP_TIMEOUT = 2,
+    WEAK_NETWORK_FAILURE_THRESHOLD = 4,
+    WEAK_NETWORK_TICK_SECONDS = 120,
+    FAILURE_STREAK_LIMIT = 6,
+    FAILURE_STREAK_PAUSE_KINDS = {
+        transport = true, auth = true, authentication = true,
+        renewal_network = true, renewal_expired = true,
+    },
+    FAILURE_STREAK_RECHECK_SECONDS = 300,
+    CONTEXT_TTL_SECONDS = 15 * 60,
+    RENEWAL_COOLDOWN_SECONDS = 10 * 60,
+    SUSPEND_EXCLUDE_THRESHOLD_SECONDS = 30,
+    WAITING_LIMIT = 12,
+    MAX_SINGLE_REPORT_SECONDS = 60,
+    TICK_BUDGET_SECONDS = 2,
+    TICK_BUDGET_RECHECK_SECONDS = 5,
+    BUDGET_SENTINEL = "weread tick budget exceeded",
 }
--- While paused, the tick still fires at this slow cadence so a reset
--- condition (event callback already handled; re-login) is noticed promptly
--- without sending anything.
-local FAILURE_STREAK_RECHECK_SECONDS = 300
--- P2 (2026-08-26): tick cost instrumentation. time.now() (ms) so on-device
--- logs can quantify UI-loop freezes per tick (failed ticks and slow ticks).
+local DEFAULT_INTERVAL_SECONDS = TUNING.DEFAULT_INTERVAL_SECONDS
+local MIN_INTERVAL_SECONDS = TUNING.MIN_INTERVAL_SECONDS
+local PAGE_DEFER_WINDOW_SECONDS = TUNING.PAGE_DEFER_WINDOW_SECONDS
+local PAGE_DEFER_DELAY_SECONDS = TUNING.PAGE_DEFER_DELAY_SECONDS
+local PAGE_DEFER_LIMIT = TUNING.PAGE_DEFER_LIMIT
+local FAILURE_DEGRADE_THRESHOLD = TUNING.FAILURE_DEGRADE_THRESHOLD
+local FAILURE_DEGRADE_TIMEOUT = TUNING.FAILURE_DEGRADE_TIMEOUT
+local FAILURE_DEGRADE_DEEP_THRESHOLD = TUNING.FAILURE_DEGRADE_DEEP_THRESHOLD
+local FAILURE_DEGRADE_DEEP_TIMEOUT = TUNING.FAILURE_DEGRADE_DEEP_TIMEOUT
+local WEAK_NETWORK_FAILURE_THRESHOLD = TUNING.WEAK_NETWORK_FAILURE_THRESHOLD
+local WEAK_NETWORK_TICK_SECONDS = TUNING.WEAK_NETWORK_TICK_SECONDS
+local FAILURE_STREAK_LIMIT = TUNING.FAILURE_STREAK_LIMIT
+local FAILURE_STREAK_PAUSE_KINDS = TUNING.FAILURE_STREAK_PAUSE_KINDS
+local FAILURE_STREAK_RECHECK_SECONDS = TUNING.FAILURE_STREAK_RECHECK_SECONDS
+local CONTEXT_TTL_SECONDS = TUNING.CONTEXT_TTL_SECONDS
+local RENEWAL_COOLDOWN_SECONDS = TUNING.RENEWAL_COOLDOWN_SECONDS
+local SUSPEND_EXCLUDE_THRESHOLD_SECONDS = TUNING.SUSPEND_EXCLUDE_THRESHOLD_SECONDS
+local WAITING_LIMIT = TUNING.WAITING_LIMIT
+local MAX_SINGLE_REPORT_SECONDS = TUNING.MAX_SINGLE_REPORT_SECONDS
+local TICK_BUDGET_SECONDS = TUNING.TICK_BUDGET_SECONDS
+local TICK_BUDGET_RECHECK_SECONDS = TUNING.TICK_BUDGET_RECHECK_SECONDS
+local BUDGET_SENTINEL = TUNING.BUDGET_SENTINEL
+
 local ok_time, time = pcall(require, "ui/time")
 if not ok_time then
     time = nil
 end
 
-local CONTEXT_TTL_SECONDS = 15 * 60
-local RENEWAL_COOLDOWN_SECONDS = 10 * 60
--- Diagnostic threshold only; suspend/resume events restart the reporting window.
-local SUSPEND_EXCLUDE_THRESHOLD_SECONDS = 30
--- Progress verification must not disable real-time reporting indefinitely.
-local WAITING_LIMIT = 12
--- The server accepts bounded durations; overflow is discarded, not queued.
-local MAX_SINGLE_REPORT_SECONDS = 60
-
--- Defer unfinished context work to limit UI blocking; only pre-send deferral is a budget outcome.
-local TICK_BUDGET_SECONDS = 2
-local TICK_BUDGET_RECHECK_SECONDS = 5
--- Sentinel raised out of _build_context when the budget trips mid-rebuild;
--- _run_pipeline converts it into a "budget" outcome (never a context error,
--- which would feed the failure-streak breaker).
-local BUDGET_SENTINEL = "weread tick budget exceeded"
-
--- Context fields that the subprocess sends back for the parent to persist.
--- Mirrors the scalar reading-state fields stored by BookStore; the chapter
--- catalog itself stays in the on-disk catalog cache written by the child.
 local CONTEXT_FIELDS = {
     "title", "reader_url", "app_id", "psvts", "pclts", "token",
     "chapter_uid", "chapter_idx", "chapter_offset", "progress", "summary",
@@ -97,6 +73,9 @@ local CONTEXT_FIELDS = {
 
 local ReadReport = {}
 ReadReport.__index = ReadReport
+-- Read-only view for tuning verification; production logic still uses the
+-- local aliases above.
+ReadReport._tuning = TUNING
 
 local function log(level, ...)
     if type(logger[level]) == "function" then
@@ -127,10 +106,10 @@ local function response_body(result)
     return result
 end
 
--- P1-C (2026-09-18, crash-report E1/E2): session-level server rejections.
+-- session-level server rejections.
 -- WeRead answers with errCode -2012 ("登录超时") / -2013 when the web
 -- session is gone; classifying them as "auth" (instead of the generic
--- "server") is what powers the failure-streak breaker (P2-F) and the
+-- "server") is what powers the failure-streak breaker and the
 -- expired-session surfacing instead of an 84-minute silent retry blind
 -- alley.
 local AUTH_ERROR_CODES = {
@@ -246,10 +225,10 @@ function ReadReport:new(options)
         get_last_page_update = options.get_last_page_update,
         position_provider = options.position_provider,
         is_online = options.is_online or function() return true end,
-        -- P1-C: one-shot host callback, pcall-guarded at the call site,
+        -- one-shot host callback, pcall-guarded at the call site,
         -- fired when the session turns expired (not on every failure).
         on_session_expired = options.on_session_expired,
-        -- P1-C §六·3 (2026-09-18): edge-triggered counterpart, fired when an
+        -- edge-triggered counterpart, fired when an
         -- accepted report clears a latched session_expired (drives the
         -- footer login-hint teardown in main.lua).
         on_session_restored = options.on_session_restored,
@@ -266,7 +245,7 @@ function ReadReport:new(options)
         consecutive_failures = 0,
         -- Recovery starts a fresh window; paused time is never queued.
         failure_streak_paused = false,
-        -- P1-C (2026-09-18, crash-report E1/E2): latched "needs login"
+        -- latched "needs login"
         -- state, surfaced via status()/Report status and a one-shot host
         -- callback instead of silent retries.
         session_expired = false,
@@ -335,12 +314,12 @@ local function backoff_delay(consecutive_failures)
 end
 
 -- Tick cadence: one report per interval; after failures the backoff (or the
--- S-12 sustained-streak stretch) takes precedence, so repeated failures
+-- Weak-network stretch) takes precedence, so repeated failures
 -- never hammer the server or drain the battery in a request storm.
 function ReadReport:_next_tick_delay()
     local consecutive = self.consecutive_failures or 0
     local interval = self:_interval()
-    -- S-12: sustained failure streak — stretch the cadence before the
+    -- sustained failure streak — stretch the cadence before the
     -- backoff ramp so retries stop colliding with page turns.
     if consecutive >= WEAK_NETWORK_FAILURE_THRESHOLD then
         return WEAK_NETWORK_TICK_SECONDS
@@ -363,9 +342,9 @@ function ReadReport:status()
         last_error = self.last_error,
         last_error_kind = self.last_error_kind,
         last_renewal_status = self.last_renewal_status,
-        -- P1-C: latched "needs login" flag for the status UI.
+        -- latched "needs login" flag for the status UI.
         session_expired = self.session_expired == true,
-        -- P2-F: circuit-breaker state for the status UI.
+        -- circuit-breaker state for the status UI.
         failure_streak_paused = self.failure_streak_paused == true,
         -- Latched per-book fatal rejection code (see _apply_outcome).
         blocked_code = self.blocked_code,
@@ -424,7 +403,7 @@ function ReadReport:_set_error(err, kind, prefix)
         log("warn", prefix or "read report error:", message)
         self.logged_error = dedup_key
     end
-    -- P1-C + 2026-12-05 hardening: latch the "needs login" state only after
+    -- latch the "needs login" state only after
     -- TWO consecutive auth-shaped failures. One -2012 can be transient —
     -- the K4 at 17:59 fired twice, then succeeded ~1 min later with NO
     -- re-login; the old immediate latch showed a false "re-login required"
@@ -445,7 +424,7 @@ function ReadReport:_set_error(err, kind, prefix)
     else
         self.auth_strikes = 0
     end
-    -- P2-F: trip the circuit breaker once the failure streak is long enough.
+    -- trip the circuit breaker once the failure streak is long enough.
     if FAILURE_STREAK_PAUSE_KINDS[kind]
         and (self.consecutive_failures or 0) >= FAILURE_STREAK_LIMIT
         and not self.failure_streak_paused then
@@ -458,7 +437,7 @@ function ReadReport:_set_error(err, kind, prefix)
     end
 end
 
--- P2-F: re-arm the pipeline after a failure-streak pause. Called by the
+-- re-arm the pipeline after a failure-streak pause. Called by the
 -- host on network recovery (onNetworkConnected), after a fresh QR login,
 -- and by start() for a new session.
 function ReadReport:reset_failure_streak(reason)
@@ -482,7 +461,7 @@ function ReadReport:reset_failure_streak(reason)
     if self.watermark and (self.failure_streak_paused or self.session_expired or self.state == "offline") then
         self.watermark = math.max(self.watermark, self.now())
     end
-    -- A re-login is the documented (qr_login P1-C/P2-F) way to clear the
+    -- A re-login is the documented (re-login flow) way to clear the
     -- latched expired-session state; the old implementation never actually
     -- did it, leaving the status line stale until the first accepted report.
     if reason == "relogin" and self.session_expired then
@@ -520,12 +499,12 @@ function ReadReport:_record_success(result)
     self.last_skip = nil
     self.consecutive_failures = 0
     self.auth_strikes = 0
-    -- P2-F/P1-C: an accepted report proves session and link are healthy.
+    -- an accepted report proves session and link are healthy.
     self.failure_streak_paused = false
     local was_session_expired = self.session_expired == true
     self.session_expired = false
     if was_session_expired and type(self.on_session_restored) == "function" then
-        -- P1-C §六·3: edge-triggered restore — only on the expired->healthy
+        -- edge-triggered restore — only on the expired->healthy
         -- transition, so the footer hint teardown fires exactly once.
         pcall(self.on_session_restored)
     end
@@ -607,7 +586,7 @@ function ReadReport:start(reason)
     -- network that recovered overnight would otherwise still wait 300s).
     self.consecutive_failures = 0
     self.auth_strikes = 0
-    -- P2-F: a fresh session re-arms the circuit breaker (a user re-start is
+    -- a fresh session re-arms the circuit breaker (a user re-start is
     -- an explicit "try again" gesture).
     self.failure_streak_paused = false
     -- Start the in-session accumulation clock: the baseline begins at now.
@@ -701,7 +680,7 @@ function ReadReport:stop(reason)
     -- No offline persistence: the unsent window since the last accepted
     -- report is discarded here (never booked, replayed, or re-attached by
     -- a later session).
-    -- P0-1B: force any deferred report-context flush before teardown so a
+    -- force any deferred report-context flush before teardown so a
     -- stopped report never leaves the last position write on disk.
     if self._context_flush_pending then
         self._context_flush_pending = false
@@ -797,7 +776,7 @@ function ReadReport:_tick(generation, task)
             self:_schedule_next(generation, task)
             return
         end
-        -- P0-2: page-turn deconfliction. A report tick is pure UI-loop work
+        -- page-turn deconfliction. A report tick is pure UI-loop work
         -- (inline HTTP + book-record writes); firing it mid page-turn is what
         -- the user perceives as stutter. Postpone while pages are being
         -- turned, with a hard ceiling so continuous reading never starves
@@ -925,7 +904,7 @@ function ReadReport:_clock_rolled_back()
     return self.watermark ~= nil and self.now() < self.watermark
 end
 
--- P0-2 helper: true when the reader turned a page within the defer window.
+-- Helper: true when the reader turned a page within the defer window.
 -- The host injects get_last_page_update (main.lua -> reader_lifecycle's
 -- onPageUpdate timestamp). Consecutive postponements are capped so a fast
 -- continuous page-turner never starves the reading-time report.
@@ -1468,7 +1447,7 @@ function ReadReport:ensure_context(book_id, force, deadline)
         book_id = book_id,
         title = self.current_book_title or book_id,
     }
-    -- P0-1A (2026-08-26 翻页卡滞修复): snapshot the persisted fields before
+    -- snapshot the persisted fields before
     -- building so an unchanged context (the common case for a 30s tick
     -- inside the TTL window) skips the full book-record write + settings
     -- flush that used to run unconditionally on every tick.
@@ -1495,7 +1474,7 @@ function ReadReport:ensure_context(book_id, force, deadline)
             return book
         end
     end
-    -- P0-1C: single-record write instead of rewriting every book's JSONs.
+    -- single-record write instead of rewriting every book's JSONs.
     self.settings:set_book(book_id, book)
     self:_schedule_context_flush()
     return book

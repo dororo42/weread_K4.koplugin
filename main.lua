@@ -68,7 +68,7 @@ function WeReadPlugin:onNetworkConnected()
 end
 
 function WeReadPlugin:init()
-    math.randomseed(os.time())
+    local function init_settings_and_import()
     self.settings = Settings:new()
     -- Auto-import manual login template if the user filled one in via USB.
     local manual_imported, manual_err = self.settings:import_manual_login()
@@ -77,10 +77,11 @@ function WeReadPlugin:init()
     elseif manual_err ~= "not_found" then
         logger.warn("manual login import skipped:", tostring(manual_err))
     end
-    -- 2026-11-12: restore the menu-selected TLS backend (explicit choices
-    -- outrank WEREAD_TLS_BACKEND in transport.resolve).
-    -- k4tls 归档支线（2026-11-15 用户拍板）：主线不恢复 tls_backend 设置，
-    -- transport.lua 默认 LuaSec。k4tls 功能完整保留在 k4tls-archived 分支。
+    end
+    local function restore_runtime_state()
+    -- Mainline is LuaSec-only (2026-12-14 cleanup). The archived TLS
+    -- experiment remains on origin/k4tls-archived; no backend setting is
+    -- restored here.
     -- 2026-11-12: clear preventScreenSaver residue left by a crashed
     -- previous session (downloader sets it during downloads; a crash skips
     -- the cleanup, arming the KOReader AutoSuspend freeze koreader#16194).
@@ -94,6 +95,8 @@ function WeReadPlugin:init()
     -- (transport consults weread.lib.pacing on every dispatch).
     local pacing_cfg = self.settings:get("pacing")
     Pacing.set_enabled((pacing_cfg or {}).enabled ~= false)
+    end
+    local function build_services()
     self.client = Client:new(self.settings)
     -- v4.0 (2.5): SQLite-backed offline index (shelf / book detail / catalog).
     -- Gracefully degrades to the existing file caches when lua-ljsqlite3 is
@@ -237,6 +240,8 @@ function WeReadPlugin:init()
             ProgressSyncDialog.notify(code, data)
         end,
     }
+    end
+    local function register_and_autostart()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
     -- Guard config access during init: corrupted settings (power loss during
@@ -252,6 +257,8 @@ function WeReadPlugin:init()
     if not rr_ok or type(read_report) ~= "table" then
         logger.warn("read_report config corrupted, using defaults")
     end
+    end
+    local function install_runtime_extras()
     self._reader_session_gen = 0
     -- v5.0 fix: expose UIManager to mixins (reader_lifecycle's deferred
     -- chapter jump uses self.scheduler; without this it errors with
@@ -318,6 +325,14 @@ function WeReadPlugin:init()
             end
         end
     end
+    end
+
+    init_settings_and_import()
+    restore_runtime_state()
+    build_services()
+    register_and_autostart()
+    install_runtime_extras()
+
     logger.info("initialized:", "version=", self.version,
         "release_base=", tostring(self.build_commit or "unknown"))
 end

@@ -680,3 +680,17 @@ describe("ReadReport background owner handover (BUG-11)", function()
         ReadReport._global_state = saved
     end)
 end)
+
+describe("ReadReport TUNING table (2026-12-14 review)", function()
+    it("exposes cadence/degrade/breaker values from one source", function()
+        local t = ReadReport._tuning
+        assert.equals(60, t.DEFAULT_INTERVAL_SECONDS)
+        assert.equals(60, t.MIN_INTERVAL_SECONDS)
+        assert.equals(120, t.WEAK_NETWORK_TICK_SECONDS)
+        assert.equals(6, t.FAILURE_STREAK_LIMIT)
+        assert.equals(300, t.FAILURE_STREAK_RECHECK_SECONDS)
+        assert.equals(2, t.TICK_BUDGET_SECONDS)
+        assert.is_true(t.FAILURE_STREAK_PAUSE_KINDS.auth)
+        assert.is_nil(t.FAILURE_STREAK_PAUSE_KINDS.server)
+    end)
+end)

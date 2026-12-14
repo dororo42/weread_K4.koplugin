@@ -127,7 +127,7 @@ Kindle 4（K4）实体键只有：5 向 D-pad、左右翻页键、Home/Back/Menu
 
 ## 传输后端
 
-插件传输层默认 LuaSec（`weread/lib/transport.lua` 的 `M.backend = "luasec"`），发布包不包含 `libk4tls.so`。Rust TLS 的 Lua 绑定仍保留为可选入口：显式设置为 `auto`/`k4tls` 时会尝试加载，缺少原生库则回退 LuaSec（v9.13 起主线不再分发该原生库，完整功能在 k4tls-archived 分支）。
+插件传输层仅支持 LuaSec（`weread/lib/transport.lua` 的 `M.backend = "luasec"`），发布包不包含 `libk4tls.so` 或 k4tls Lua 绑定。历史 Rust TLS 绑定完整保留在 `origin/k4tls-archived` 分支；主线收到旧 `WEREAD_TLS_BACKEND=k4tls` 配置时会回退 LuaSec，并在日志中给出可检索原因。
 
 ## [版本变更日志](ChangeLog.md)
 

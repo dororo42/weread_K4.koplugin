@@ -274,3 +274,19 @@ describe("Pacing enabled switch and url wrappers", function()
         Pacing.note_success_url(nil)
     end)
 end)
+
+describe("Pacing UI-loop safety (2026-12-14 review)", function()
+    it("caps inline sleep to sub-second gaps only", function()
+        assert.equals(1, Pacing.INLINE_SLEEP_MAX_SECONDS)
+    end)
+
+    it("uses a module-local PRNG without reseeding math.random", function()
+        local saved = math.randomseed
+        local called = false
+        rawset(math, "randomseed", function() called = true end)
+        local a, b = Pacing.random(), Pacing.random()
+        rawset(math, "randomseed", saved)
+        assert.is_false(called)
+        assert.is_true(type(a) == "number" and type(b) == "number")
+    end)
+end)

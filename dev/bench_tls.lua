@@ -1,11 +1,14 @@
--- TLS backend bench: libk4tls (Rust/rustls, C ABI) vs LuaSec, on-device.
+-- TLS backend bench: LuaSec always; k4tls only on an archived checkout.
 -- Each sample = full connection (DNS + TCP + TLS handshake + GET response)
 -- to the target URL with redirect off. 1 warmup + N timed samples per
--- backend, 0.3s spacing. Read-only; does not touch plugin settings.
+-- available backend, 0.3s spacing. Read-only; does not touch plugin settings.
 --
 -- Usage (device, KOReader tree):  luajit dev/bench_tls.lua [N]
 -- 2026-11-10 first run (K5, n=10): k4tls MEAN 0.837s vs LuaSec 0.866s —
 -- R4 PASS, see ~/reports/2026-11-10-K4weread-R4-bench报告-*.md.
+-- Mainline is LuaSec-only since v9.13; the full k4tls comparison lives on
+-- origin/k4tls-archived. This script skips that half when the module is
+-- absent instead of failing.
 package.path = "/mnt/us/koreader/common/?.lua;/mnt/us/koreader/plugins/weread_K4.koplugin/?.lua;" .. package.path
 package.cpath = "/mnt/us/koreader/common/?.so;/mnt/us/koreader/common/socket/?.so;" .. package.cpath
 
@@ -26,7 +29,7 @@ local function run_one_luasec()
     return ok, code
 end
 
-local k4 = require("weread.lib.k4tls")
+local ok_k4, k4 = pcall(require, "weread.lib.k4tls")
 local function run_one_k4tls()
     local t = {}
     local ok, status = k4.request{
@@ -63,8 +66,12 @@ end
 
 print("== R4 bench: " .. URL .. " ==")
 print("luajit:", jit and jit.version or _VERSION)
-print("k4tls version:", tostring(k4.version()))
 bench("luasec", run_one_luasec)
-socket.sleep(1)
-bench("k4tls  ", run_one_k4tls)
+if ok_k4 and k4 then
+    print("k4tls version:", tostring(k4.version()))
+    socket.sleep(1)
+    bench("k4tls  ", run_one_k4tls)
+else
+    print("k4tls: archived on origin/k4tls-archived; skipping this half")
+end
 print("== done ==")
