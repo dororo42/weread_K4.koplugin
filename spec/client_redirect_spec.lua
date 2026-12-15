@@ -582,3 +582,24 @@ describe("Client endpoint text budgets (ENG-01)", function()
             Client.text_limit_for_url("https://example.com/unknown"))
     end)
 end)
+
+describe("Client gateway shelf sync budget", function()
+    it("uses a larger bounded ceiling for /shelf/sync", function()
+        local client = Client:new({
+            get = function(_self, key, default)
+                if key == "api_key" then return "spec-key" end
+                return default
+            end,
+        })
+        local captured
+        client.post_json = function(_self, _url, _data, opts)
+            captured = opts
+            return {}, 200, {}
+        end
+        client:gateway("/shelf/sync", {})
+        assert.is_not_nil(captured)
+        assert.equals(16 * 1024 * 1024, captured.max_bytes)
+        assert.equals("/shelf/sync", captured.diagnostic_api)
+        assert.is_true(captured.skip_cookie)
+    end)
+end)

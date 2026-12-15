@@ -77,6 +77,13 @@ The following fixes address confirmed findings in the 2026-12-13 audit report; t
 - 阅读时长调参收口为单一 `TUNING` 表，审计编号集中到一处说明；`main.lua` 初始化拆为五个阶段函数并移除全局 `math.randomseed`，pacing 与设备 ID 改用模块内局部 PRNG。
   Read-report tuning values are consolidated into one `TUNING` table with audit references centralized; `main.lua` init is split into five stage functions, global `math.randomseed` is removed, and pacing/device IDs use module-local PRNGs.
 
+### 补充 / Addendum（2026-12-15，随 v9.15 条目补充，不单独发版 / folded into this entry, no separate release）
+
+- 修复大书架同步：`/shelf/sync` 的网关响应不再误用默认 4MiB 文本上限，改为仅该端点使用 16MiB mid-body 上限；K4 约 10k 本书的响应不会再在传输层被截断，书架可以正常更新。
+  Fix large-shelf sync: `/shelf/sync` no longer inherits the generic 4MiB text ceiling; only that API gets a 16MiB mid-body limit so ~10k-book K4 shelves are not truncated before parsing.
+- 书架缓存一致性：SQLite 写失败时不再写入“已同步”时间戳，下一轮打开会重试；错误响应不再被当作空书架落盘；Client 与 UI 双层校验 `books` 载荷。
+  Shelf-cache integrity: a failed SQLite write no longer records a sync timestamp, error payloads are never cached as an empty shelf, and the `books` payload is validated in both Client and UI.
+
 ## [v9.14] - 2026-12-02
 
 ### Fixed / 修复

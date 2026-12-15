@@ -58,7 +58,12 @@ local function fake_plugin()
             if value ~= nil then return value end
             return default
         end,
-        set = function(self, key, value) self.data[key] = value end,
+        set = function(self, key, value)
+            self.data[key] = value
+            if key == ShelfTrim.SETTINGS_KEY then
+                library_spec_state.synced_at = value
+            end
+        end,
     }
     local plugin = setmetatable({ settings = settings }, { __index = Library })
 
@@ -155,5 +160,31 @@ describe("showBookshelf background sync ordering (2026-11-12, 10k-shelf freeze)"
         -- the sync bookkeeping must only be recorded after the cache write
         assert.truthy(joined:find("cacheShelf") < (joined:find("markSynced") or math.huge),
             "expected mark_synced after cacheShelf, got: " .. joined)
+    end)
+end)
+
+describe("showBookshelf cache integrity", function()
+    it("does not mark a failed cache write as synced", function()
+        local plugin = fake_plugin()
+        plugin.library_db.cacheShelf = function()
+            plugin.calls[#plugin.calls + 1] = "cacheShelf-failed"
+            return false
+        end
+        plugin:showBookshelf()
+        library_spec_state.scheduled()
+        assert.is_false(ShelfTrim.is_fresh(plugin.settings, os.time()))
+    end)
+
+    it("does not cache an error response as an empty shelf", function()
+        local plugin = fake_plugin()
+        plugin.cached_shelf = nil
+        plugin.client.get_shelf = function()
+            plugin.calls[#plugin.calls + 1] = "network-error-payload"
+            return { errCode = -2012 }, 200, {}
+        end
+        plugin:showBookshelf()
+        local joined = table.concat(plugin.calls, ",")
+        assert.is_nil(joined:find("cacheShelf", 1, true))
+        assert.is_false(ShelfTrim.is_fresh(plugin.settings, os.time()))
     end)
 end)

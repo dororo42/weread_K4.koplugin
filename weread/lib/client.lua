@@ -60,6 +60,12 @@ local TEXT_LIMITS = {
     content = 8 * 1024 * 1024,
     mp = 8 * 1024 * 1024,
 }
+-- 2026-12-15: /shelf/sync is a gateway API (the URL alone is generic), and
+-- the device shelf is ~10k books. The old 4MiB URL-default truncated it in
+-- mid-body (`binary response exceeds the 4194304-byte limit`). This is still
+-- a bounded ceiling, not a recommended allocation; only this endpoint gets
+-- the larger budget.
+local SHELF_SYNC_MAX_BYTES = 16 * 1024 * 1024
 local function text_limit_for(url)
     local text = tostring(url or "")
     local path = text:match("^https?://[^/]+(/[^%?#]*)") or ""
@@ -917,13 +923,18 @@ function Client:gateway(api_name, params)
     if api_key == "" then
         error("WeRead API key is not configured")
     end
-    return self:post_json("https://i.weread.qq.com/api/agent/gateway", payload, {
+    local request_opts = {
         diagnostic_api = api_name,
         skip_cookie = true,
         headers = {
             ["Authorization"] = "Bearer " .. api_key,
         },
-    })
+    }
+    if api_name == "/shelf/sync" then
+        request_opts.max_bytes = SHELF_SYNC_MAX_BYTES
+    end
+    return self:post_json("https://i.weread.qq.com/api/agent/gateway",
+        payload, request_opts)
 end
 
 function Client:get_shelf()
@@ -961,6 +972,15 @@ function Client:get_shelf()
         "albums=", table_summary(type(result) == "table" and result.albums or nil),
         "mp=", table_summary(type(result) == "table" and result.mp or nil)
     )
+    -- A 2xx gateway error payload must not be treated as a valid empty shelf:
+    -- the caller would cache {} and make the next open look "up to date".
+    local err_code = type(result) == "table"
+        and (result.errCode or result.errcode) or nil
+    if type(result) ~= "table" or type(result.books) ~= "table"
+        or (err_code ~= nil and tonumber(err_code) ~= 0) then
+        error("shelf sync returned no valid books payload"
+            .. (err_code ~= nil and (" (errCode=" .. tostring(err_code) .. ")") or ""), 0)
+    end
     return result, code, headers
 end
 

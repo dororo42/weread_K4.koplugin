@@ -43,6 +43,21 @@ local function format_date(value)
     return os.date("%Y-%m-%d", timestamp)
 end
 
+-- 2026-12-15: a 2xx gateway error payload must never become an empty shelf.
+-- Return the books array only when the response is structurally valid and has
+-- no explicit error code. This is a UI-side guard in addition to the Client
+-- check, so alternate/stubbed clients obey the same contract.
+local function shelf_books_payload(result)
+    if type(result) ~= "table" or type(result.books) ~= "table" then
+        return nil
+    end
+    local err_code = result.errCode or result.errcode
+    if err_code ~= nil and tonumber(err_code) ~= 0 then
+        return nil
+    end
+    return result.books
+end
+
 local function list_items_per_page()
     local perpage = 14
     if G_reader_settings and G_reader_settings.readSetting then
@@ -74,8 +89,8 @@ function M:showBookshelf()
             local ok, result = pcall(function()
                 return self.client:get_shelf()
             end)
-            if ok and type(result) == "table"
-                and type(result.books) == "table" then
+            local fresh_books = ok and shelf_books_payload(result) or nil
+            if fresh_books then
                 -- 2026-11-12 (10k-shelf freeze): repaint FIRST (in-memory
                 -- bucket split + in-place rebuild, sub-second) so the user
                 -- sees fresh books immediately; the multi-second SQLite
@@ -84,14 +99,25 @@ function M:showBookshelf()
                 -- the whole cacheShelf before repainting (measured: report
                 -- tick delayed 30s behind a 21.5s refresh on a 10162-book
                 -- shelf).
-                self:_applyShelfBooks(result.books)
+                self:_applyShelfBooks(fresh_books)
                 self:refreshShelfCacheIndicators()
+                local cached_ok, cached = false, false
                 if self.library_db then
-                    pcall(function() self.library_db:cacheShelf(result.books) end)
+                    cached_ok, cached = pcall(function()
+                        return self.library_db:cacheShelf(fresh_books)
+                    end)
                 end
-                ShelfTrim.mark_synced(self.settings, os.time())
-                logger.info("background shelf refresh: cached",
-                    "books=", tostring(#result.books))
+                -- Only a successful cache write earns a freshness window;
+                -- otherwise the next open must retry instead of serving a
+                -- stale SQLite shelf for up to FRESH_SECONDS.
+                if cached_ok and cached ~= false then
+                    ShelfTrim.mark_synced(self.settings, os.time())
+                    logger.info("background shelf refresh: cached",
+                        "books=", tostring(#fresh_books))
+                else
+                    logger.warn("background shelf refresh repainted but cache "
+                        .. "write failed:", tostring(cached))
+                end
             elseif not ok then
                 logger.warn("background shelf refresh failed:", log_error(result))
             end
@@ -121,18 +147,29 @@ function M:showBookshelf()
             ))
             return
         end
-        local all_books = type(result) == "table"
-            and type(result.books) == "table"
-            and result.books
-            or {}
+        local all_books = shelf_books_payload(result)
+        if not all_books then
+            self:closeBusy()
+            logger.err("load bookshelf failed: invalid shelf response",
+                "error=", log_error(result))
+            self:showInfo(T(_("Load bookshelf failed:\n%1"),
+                "invalid shelf response"))
+            return
+        end
         -- v4.0 (2.5): persist the fetched shelf into the SQLite library_db
         -- so the offline fallback above can serve it later.
+        local cached_ok, cached = false, false
         if self.library_db then
-            pcall(function() self.library_db:cacheShelf(all_books) end)
+            cached_ok, cached = pcall(function()
+                return self.library_db:cacheShelf(all_books)
+            end)
         end
-        -- v9.2: record the sync time so the offline-first background
-        -- refresh can honor the freshness window.
-        ShelfTrim.mark_synced(self.settings, os.time())
+        -- v9.2 + 2026-12-15: only a successful cache write records sync time.
+        if cached_ok and cached ~= false then
+            ShelfTrim.mark_synced(self.settings, os.time())
+        else
+            logger.warn("bookshelf cache write failed:", tostring(cached))
+        end
         self:_presentShelf(all_books)
     end)
 end
