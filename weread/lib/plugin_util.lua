@@ -174,6 +174,19 @@ local TRANSIENT_TRANSPORT_PATTERNS = {
     "broken pipe",
 }
 
+-- 2026-12-15: transport.request uses a string token to defer a request
+-- without sleeping the KOReader UI loop. Callers need to distinguish that
+-- scheduling signal from a real transport failure. Accept both the current
+-- `%.3f` form and the legacy integer form.
+function PluginUtil.pacing_wait_seconds(err)
+    local seconds = tostring(err or ""):match("weread_pacing_wait:(%d+%.?%d*):")
+    return tonumber(seconds)
+end
+
+function PluginUtil.is_pacing_wait_error(err)
+    return PluginUtil.pacing_wait_seconds(err) ~= nil
+end
+
 function PluginUtil.is_transient_transport_error(err)
     local text = tostring(err or ""):lower()
     for _i, pattern in ipairs(TRANSIENT_TRANSPORT_PATTERNS) do

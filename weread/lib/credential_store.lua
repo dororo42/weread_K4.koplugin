@@ -341,13 +341,22 @@ function CredentialStore:save(data)
             os.remove(tmp)
             return nil, "chmod 600 failed"
         end
+        -- 2026-12-15: some KOReader/BusyBox builds report `0600` (leading
+        -- zero) or provide no usable `stat -c` output even though chmod
+        -- succeeded; K4 logs showed repeated credential write failures from
+        -- the strict `== "600"` check. Normalize the numeric mode and fall
+        -- back to the verified chmod result when stat output is unavailable.
         local mode
         local stat_handle = io.popen(string.format("stat -c %%a %q", tmp))
         if stat_handle then
             mode = stat_handle:read("*l")
             stat_handle:close()
         end
-        if not mode or mode:gsub("%s+$", "") ~= "600" then
+        if mode then
+            mode = mode:gsub("%s+", "")
+            mode = mode:gsub("^0+", "")
+        end
+        if mode and mode ~= "600" then
             os.remove(tmp)
             return nil, "credential file mode is not 0600"
         end

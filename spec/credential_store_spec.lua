@@ -211,6 +211,25 @@ describe("CredentialStore release-gate failure paths (BUG-05/07)", function()
         assert.equals("pv", loaded.cookies.pgv_pvid)
     end)
 
+    it("accepts a stat mode with a leading zero", function()
+        local store = assert(CredentialStore.new(TEST_PATH))
+        local saved_popen = io.popen
+        rawset(io, "popen", function()
+            return setmetatable({}, {
+                __index = function(_self, key)
+                    if key == "read" then
+                        return function() return "0600" end
+                    end
+                    return function() end
+                end,
+            })
+        end)
+        local ok, err = store:save({ api_key = "mode-lead-zero" })
+        rawset(io, "popen", saved_popen)
+        assert.is_true(ok, tostring(err))
+        assert.equals("mode-lead-zero", store:load().api_key)
+    end)
+
     it("does not return success when chmod fails", function()
         local store = assert(CredentialStore.new(TEST_PATH))
         assert.is_true(store:save({ api_key = "first" }))

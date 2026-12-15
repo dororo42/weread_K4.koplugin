@@ -694,3 +694,26 @@ describe("ReadReport TUNING table (2026-12-14 review)", function()
         assert.is_nil(t.FAILURE_STREAK_PAUSE_KINDS.server)
     end)
 end)
+
+describe("ReadReport pacing defer (2026-12-15 review)", function()
+    local PluginUtil = require("weread.lib.plugin_util")
+
+    it("recognizes both decimal and integer pacing tokens", function()
+        assert.equals(15, PluginUtil.pacing_wait_seconds("weread_pacing_wait:15.000:report"))
+        assert.equals(15, PluginUtil.pacing_wait_seconds("weread_pacing_wait:15:report"))
+        assert.is_nil(PluginUtil.pacing_wait_seconds("closed"))
+    end)
+
+    it("does not count a pacing defer as a failed report window", function()
+        local report = new_report()
+        local outcome = {
+            accepted = false,
+            reported_seconds = 60,
+            error = "weread_pacing_wait:15.000:report",
+            error_kind = "pacing",
+        }
+        assert.is_false(report:_apply_outcome(outcome))
+        assert.equals(0, report.consecutive_failures)
+        assert.is_false(report.session_expired)
+    end)
+end)

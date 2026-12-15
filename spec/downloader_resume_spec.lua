@@ -661,3 +661,98 @@ describe("Downloader resume asset metadata integrity (BUG-04)", function()
         assert.equals(3, #books_table.B1.chapters)
     end)
 end)
+
+describe("Downloader pacing defer (2026-12-15 review)", function()
+    teardown(__CLEAR)
+
+    it("reschedules a deferred step without failing the download", function()
+        -- previous describes' teardown restored the originals; reinstall the
+        -- same stub instances before loading the module under test again.
+        local noop = function() end
+        for name, instance in pairs({
+            ["ui/widget/confirmbox"] = { new = function(_class, opts) return opts end },
+            device = { screen = {}, setRotationMode = noop, isKobo = function() return false end },
+            pluginshare = {},
+            ["ui/uimanager"] = {
+                scheduleIn = function() end, unschedule = noop,
+                close = noop, show = noop, preventStandby = noop,
+                allowStandby = noop, forceRePaint = noop,
+            },
+            ["weread.lib.logger"] = {
+                info = noop, warn = noop, err = noop, dbg = noop,
+                scoped = function() return {
+                    info = noop, warn = noop, err = noop, dbg = noop,
+                } end,
+            },
+            ["ui/time"] = { now = function() return 0 end },
+            ["ffi/util"] = { template = function(text) return text end },
+            bit = {},
+            ["weread.lib.crypto"] = { sha256_hex = function() return "" end },
+            ["weread.lib.reader_state"] = {},
+            ["weread.lib.protocol"] = {},
+            ["weread.lib.book_store"] = {},
+            ["weread.lib.plugin_util"] = {
+                is_pacing_wait_error = function(err)
+                    return tostring(err or ""):find("weread_pacing_wait:", 1, true) ~= nil
+                end,
+                pacing_wait_seconds = function(err)
+                    return tonumber(tostring(err or ""):match("weread_pacing_wait:(%d+%.?%d*):"))
+                end,
+                mkdirs = function() return true end,
+                safe_callback = function(_label, fn) return fn end,
+                display_error = tostring,
+                is_transient_transport_error = function() return false end,
+            },
+            ["weread.lib.i18n"] = { tr = function(text) return text end },
+            ["weread.lib.footnotes"] = {
+                validate = function() return true end,
+                has_converted = function() return false end,
+                footnote_css_for = function() return "" end,
+            },
+            ["weread.lib.foreground_barrier"] = {
+                active = function() return false end,
+                max_defers = function() return 60 end,
+                set = noop, clear = noop,
+            },
+            ["weread.ui.download_dialog"] = {
+                new = function()
+                    return { show = noop, close = noop, setTitle = noop,
+                        reportProgress = noop }
+                end,
+            },
+            ["weread.lib.content"] = {},
+        }) do
+            package.preload[name] = function() return instance end
+            package.loaded[name] = instance
+        end
+        package.loaded["weread.lib.downloader"] = nil
+        local FreshDownloader = require("weread.lib.downloader")
+        local dl = setmetatable({}, { __index = FreshDownloader })
+        local UIManager = package.loaded["ui/uimanager"]
+        assert.is_table(UIManager)
+        local saved_schedule = UIManager.scheduleIn
+        local queue = {}
+        UIManager.scheduleIn = function(_self, delay, fn)
+            queue[#queue + 1] = { delay = delay, fn = fn }
+        end
+        local calls = 0
+        local dl_state = {}
+        dl:_scheduleGuarded(dl_state, function()
+            calls = calls + 1
+            if calls == 1 then
+                error("weread_pacing_wait:15.000:report", 0)
+            end
+            return true
+        end, 0)
+        assert.equals(1, #queue)
+        assert.equals(0, queue[1].delay)
+        queue[1].fn()
+        assert.equals(1, calls)
+        assert.equals(2, #queue)
+        assert.equals(15, queue[2].delay)
+        queue[2].fn()
+        UIManager.scheduleIn = saved_schedule
+        assert.equals(2, calls)
+        assert.equals(1, dl_state._pacing_defers)
+    end)
+end)

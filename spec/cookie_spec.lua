@@ -82,3 +82,18 @@ describe("Cookie.merge_set_cookie capacity (BUG-06)", function()
         assert.equals("accepted", cookies.wr_k33)
     end)
 end)
+
+describe("Cookie.merge_set_cookie full jar (2026-12-15 review)", function()
+    it("still updates an existing key after rejecting a new key in one header", function()
+        local cookies = {}
+        for i = 1, 32 do cookies["wr_k" .. i] = "old" .. i end
+        Cookie.merge_set_cookie(cookies,
+            "wr_new=rejected; wr_k32=new32; wr_k1=new1")
+        assert.is_nil(cookies.wr_new)
+        assert.equals("new32", cookies.wr_k32)
+        assert.equals("new1", cookies.wr_k1)
+        local count = 0
+        for _ in pairs(cookies) do count = count + 1 end
+        assert.equals(32, count)
+    end)
+end)

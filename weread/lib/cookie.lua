@@ -62,14 +62,20 @@ function Cookie.merge_set_cookie(cookies, set_cookie)
                 -- BUG-06: the 32-key cap applies to NEW keys only. Rejecting
                 -- an update to an existing key broke wr_skey rotation once
                 -- the jar was full (symptom: renewal succeeds, session dies).
+                local allow = true
                 if cookies[name] == nil then
                     local count = 0
                     for _ in pairs(cookies) do count = count + 1 end
                     if count >= 32 then
-                        break
+                        -- Skip only the NEW key. 2026-12-15: `break` here also
+                        -- skipped later updates to EXISTING keys in the same
+                        -- Set-Cookie header (including wr_skey rotation).
+                        allow = false
                     end
                 end
-                cookies[name] = value
+                if allow then
+                    cookies[name] = value
+                end
             end
         end
     end

@@ -770,6 +770,19 @@ describe("ProgressSync process-wide upload single-flight (BUG-01)", function()
         return setmetatable(obj, { __index = PS }), scheduled
     end
 
+    it("releases the owner when the snapshot starts offline", function()
+        local obj, scheduled = make_self()
+        obj.is_online = function() return false end
+        assert.is_false(obj:_upload_snapshot({ book_id = "B1", percent = 40 },
+            "document_close", false, { detached = true }))
+        assert.equals(0, #scheduled)
+        assert.is_nil(store.weread_progress_upload_owner)
+        local retry, retry_scheduled = make_self(false)
+        assert.is_true(retry:_upload_snapshot({ book_id = "B1", percent = 45 },
+            "manual", false))
+        assert.equals(1, #retry_scheduled)
+    end)
+
     it("allows only one in-flight upload per account and book", function()
         local obj, scheduled = make_self()
         assert.is_true(obj:_upload_snapshot({ book_id = "B1", percent = 40 },

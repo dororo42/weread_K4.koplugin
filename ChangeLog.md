@@ -84,6 +84,13 @@ The following fixes address confirmed findings in the 2026-12-13 audit report; t
 - 书架缓存一致性：SQLite 写失败时不再写入“已同步”时间戳，下一轮打开会重试；错误响应不再被当作空书架落盘；Client 与 UI 双层校验 `books` 载荷。
   Shelf-cache integrity: a failed SQLite write no longer records a sync timestamp, error payloads are never cached as an empty shelf, and the `books` payload is validated in both Client and UI.
 
+### 补充 / Addendum（2026-12-15，随 v9.15 条目补充，不单独发版 / folded into this entry, no separate release）
+
+- 修复近期审查暴露的边界问题：QR pacing token 兼容三位小数；K4 凭据权限检查兼容前导零与无 stat 输出；离线关闭上传释放单飞 owner；单章 EPUB 补齐 toc.ncx 并对损坏正文 fail-closed；Cookie 满额不再阻断同一响应头后续已有键更新。
+  Fix review findings: QR pacing tokens now accept three decimals; K4 credential mode checks accept leading zeros and missing stat output; offline close-upload releases its single-flight owner; single-chapter EPUBs include toc.ncx and fail closed on missing bodies; a full Cookie jar no longer blocks later existing-key updates in the same header.
+- pacing defer 不再被计为失败：新增共享解析 helper；阅读上报保留窗口并短延期，下载步骤按服务端要求重排并设上限；网关 API 按接口设置响应上限（shelf/chapterinfo 16MiB、stats/search 8MiB、book info/progress 更低），release workflow 两个 job 固定到同一 SHA。
+  Pacing defers are no longer counted as failures: a shared parser keeps read-report windows and reschedules download steps with a bounded retry; gateway APIs get per-endpoint response ceilings (shelf/chapterinfo 16MiB, stats/search 8MiB, lower for info/progress), and both release jobs are pinned to the verified SHA.
+
 ## [v9.14] - 2026-12-02
 
 ### Fixed / 修复

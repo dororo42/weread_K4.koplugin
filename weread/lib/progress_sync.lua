@@ -543,6 +543,10 @@ function ProgressSync:_upload_snapshot(position, reason, show_result, options)
     })
     if not self.is_online() then
         self.state = "offline"
+        -- Release the single-flight owner before returning: the pending
+        -- position is already persisted, and a later online retry must not be
+        -- blocked by an owner that never started an upload.
+        finish_upload()
         if show_result then self.notify("offline", {}) end
         return false
     end

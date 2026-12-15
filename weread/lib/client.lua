@@ -66,6 +66,17 @@ local TEXT_LIMITS = {
 -- a bounded ceiling, not a recommended allocation; only this endpoint gets
 -- the larger budget.
 local SHELF_SYNC_MAX_BYTES = 16 * 1024 * 1024
+-- 2026-12-15: gateway calls share ONE URL, so the URL-based helper cannot
+-- scale them individually. Keep bounded per-API ceilings; unknown APIs keep
+-- the conservative 4MiB default.
+local GATEWAY_API_LIMITS = {
+    ["/shelf/sync"] = SHELF_SYNC_MAX_BYTES,
+    ["/book/chapterinfo"] = 16 * 1024 * 1024,
+    ["/book/info"] = 2 * 1024 * 1024,
+    ["/book/getprogress"] = 1 * 1024 * 1024,
+    ["/readdata/detail"] = 8 * 1024 * 1024,
+    ["/store/search"] = 8 * 1024 * 1024,
+}
 local function text_limit_for(url)
     local text = tostring(url or "")
     local path = text:match("^https?://[^/]+(/[^%?#]*)") or ""
@@ -930,8 +941,9 @@ function Client:gateway(api_name, params)
             ["Authorization"] = "Bearer " .. api_key,
         },
     }
-    if api_name == "/shelf/sync" then
-        request_opts.max_bytes = SHELF_SYNC_MAX_BYTES
+    local api_limit = GATEWAY_API_LIMITS[api_name]
+    if api_limit then
+        request_opts.max_bytes = api_limit
     end
     return self:post_json("https://i.weread.qq.com/api/agent/gateway",
         payload, request_opts)

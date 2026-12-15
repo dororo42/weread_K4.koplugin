@@ -7,13 +7,41 @@
 package.preload["bit"] = function() return {} end
 package.preload["weread.lib.crypto"] = function() return {} end
 package.preload["weread.lib.reader_state"] = function() return {} end
-package.preload["weread.lib.protocol"] = function() return {} end
-package.preload["weread.lib.book_store"] = function() return {} end
+package.preload["weread.lib.protocol"] = function()
+    return { reader_url = function() return "https://weread.qq.com" end }
+end
+package.preload["weread.lib.book_store"] = function()
+    return { resolved_dir = function()
+        return rawget(_G, "__EPUB_CHAPTER_TEST_DIR") or "/tmp/weread-single-chapter-test"
+    end }
+end
 package.preload["weread.lib.i18n"] = function()
     return { tr = function(text) return text end }
 end
 package.preload["ffi/util"] = function()
     return { template = function(text) return text end }
+end
+-- Single-chapter integration tests capture the entries handed to write_epub.
+package.preload["ffi/archiver"] = function()
+    return {
+        Writer = {
+            new = function()
+                return {
+                    open = function(self, path)
+                        self._path = path
+                        os.execute("mkdir -p '" .. path:match("^(.*)/[^/]+$"):gsub("'", "'\\''") .. "'")
+                        local f = assert(io.open(path, "wb"))
+                        f:write("stub")
+                        f:close()
+                        return true
+                    end,
+                    setZipCompression = function() end,
+                    addFileFromMemory = function() end,
+                    close = function() end,
+                }
+            end,
+        },
+    }
 end
 
 local Content = require("weread.lib.content")
@@ -153,5 +181,57 @@ describe("EPUB input integrity helpers (BUG-02/03)", function()
         f:close()
         assert.has_error(function() Content.read_required_file(path, "body") end)
         os.remove(path)
+    end)
+end)
+
+-- Single/separate chapter downloads must produce the same complete package
+-- skeleton as the streamed whole-book path.
+describe("Content.save_chapter_epub package completeness", function()
+    it("emits a TOC entry referenced by the OPF spine", function()
+        rawset(_G, "__EPUB_CHAPTER_TEST_DIR", os.tmpname() .. "-dir")
+        local captured
+        local saved_add = Content._verify_epub_references
+        local saved_verify = Content.verify_epub_package
+        Content._verify_epub_references = function(opf, names)
+            captured = { opf = opf, names = names }
+            return true
+        end
+        Content.verify_epub_package = function() return true, 7 end
+        local settings = {
+            get = function(_self, key, default)
+                if key == "cache_dir" then
+                    return rawget(_G, "__EPUB_CHAPTER_TEST_DIR")
+                end
+                return default
+            end,
+        }
+        local path = Content.save_chapter_epub(settings,
+            { book_id = "B1", title = "Book" },
+            { chapterUid = 1, title = "Chapter" },
+            "<p>body</p>", {}, "body{}")
+        Content._verify_epub_references = saved_add
+        Content.verify_epub_package = saved_verify
+        assert.is_string(path)
+        assert.is_not_nil(captured)
+        assert.equals(1, captured.names["OEBPS/toc.ncx"])
+        assert.is_not_nil(captured.opf:find('id="toc"', 1, true))
+        assert.is_not_nil(captured.opf:find('toc="toc"', 1, true))
+    end)
+
+    it("fails closed when the spooled chapter body is missing", function()
+        rawset(_G, "__EPUB_CHAPTER_TEST_DIR", os.tmpname() .. "-dir")
+        local settings = {
+            get = function(_self, key, default)
+                if key == "cache_dir" then
+                    return rawget(_G, "__EPUB_CHAPTER_TEST_DIR")
+                end
+                return default
+            end,
+        }
+        assert.has_error(function()
+            Content.save_chapter_epub(settings,
+                { book_id = "B1", title = "Book" },
+                { chapterUid = 2, title = "Broken" }, nil, {}, "body{}")
+        end)
     end)
 end)

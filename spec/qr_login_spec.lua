@@ -520,19 +520,22 @@ end)
 describe("QRLogin request budget (BUG-15)", function()
     before_each(reset_ui_calls)
 
-    it("defers the next tick on a pacing wait without cancelling login", function()
-        local obj = new_modal_login()
-        obj:_show_qr("UID-1", 1)
-        flush_qr_show()
-        obj._request_json = function() error("weread_pacing_wait:15:login", 0) end
-        local before = #ui_calls.scheduled
-        obj:_poll("UID-1", 1)
-        assert.equals(1, obj.generation)
-        assert.equals(0, #ui_calls.closed)
-        assert.equals(before + 1, #ui_calls.scheduled)
-        local entry = ui_calls.schedules[#ui_calls.schedules]
-        assert.equals(15, entry.seconds)
-    end)
+    for _, token in ipairs({ "weread_pacing_wait:15:login",
+        "weread_pacing_wait:15.000:login" }) do
+        it("defers the next tick on " .. token .. " without cancelling login", function()
+            local obj = new_modal_login()
+            obj:_show_qr("UID-1", 1)
+            flush_qr_show()
+            obj._request_json = function() error(token, 0) end
+            local before = #ui_calls.scheduled
+            obj:_poll("UID-1", 1)
+            assert.equals(1, obj.generation)
+            assert.equals(0, #ui_calls.closed)
+            assert.equals(before + 1, #ui_calls.scheduled)
+            local entry = ui_calls.schedules[#ui_calls.schedules]
+            assert.equals(15, entry.seconds)
+        end)
+    end
 
     it("does not issue a request while another poll is in flight", function()
         local obj = new_modal_login()

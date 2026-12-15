@@ -362,6 +362,23 @@ function Downloader:_scheduleGuarded(dl, step_fn, delay)
             dl._barrier_defers = 0
         end
         local ok, err = xpcall(step_fn, debug.traceback)
+        if not ok and PluginUtil.is_pacing_wait_error(err) then
+            -- 2026-12-15: a transport defer means NO request was made. Reschedule
+            -- the same step after the server-requested cooldown instead of
+            -- burning the download as a failure. Bounded to avoid a stuck job.
+            dl._pacing_defers = (dl._pacing_defers or 0) + 1
+            if dl._pacing_defers <= 12 then
+                local wait = math.max(0.5,
+                    PluginUtil.pacing_wait_seconds(err) or 0.5)
+                if type(logger.dbg) == "function" then
+                    logger.dbg("download step deferred by pacing:",
+                        tostring(wait), "retry=", tostring(dl._pacing_defers))
+                end
+                UIManager:scheduleIn(wait, run_guarded)
+                return
+            end
+            err = "pacing defer limit exceeded: " .. tostring(err)
+        end
         if not ok then
             self:_releaseStandby(dl)
             if dl.progress_dialog then
@@ -1366,9 +1383,10 @@ function Downloader:_step(dl)
             -- (whole-book) so RAM stays bounded on K4's 256MB.
             local function read_body(uid)
                 -- B2: prefer the footnote-rendered copy, fall back to the
-                -- pristine spool body.
+                -- pristine spool body. BUG-03: a missing body is NOT an empty
+                -- chapter; return nil so save_chapter_epub fails closed.
                 return Content.read_file(Content.spool_rendered_path(self.settings, dl.book, uid))
-                    or Content.read_file(dl.body_paths and dl.body_paths[uid]) or ""
+                    or Content.read_file(dl.body_paths and dl.body_paths[uid])
             end
             -- Spooled asset metadata stores spool-relative paths; resolve to
             -- absolute paths for save_chapter_epub's read_file.

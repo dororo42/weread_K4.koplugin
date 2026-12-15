@@ -136,7 +136,10 @@ local function error_text(err)
 end
 
 local function pacing_wait_seconds(err)
-    local seconds = error_text(err):match("weread_pacing_wait:(%d+):")
+    -- transport emits `%.3f` seconds (e.g. 15.000). Accept both decimal and
+    -- legacy integer forms; a decimal token previously failed this match and
+    -- turned a planned defer into a fatal QR login failure.
+    local seconds = error_text(err):match("weread_pacing_wait:(%d+%.?%d*):")
     return tonumber(seconds)
 end
 

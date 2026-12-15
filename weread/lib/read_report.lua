@@ -855,9 +855,16 @@ function ReadReport:_tick(generation, task)
                     "elapsed_ms=", tostring(elapsed_ms))
             end
         end
-        if outcome and outcome.error_kind == "budget" then
-            -- No duration was sent; retry context work shortly, retaining only the capped window.
-            self:_schedule_next(generation, task, TICK_BUDGET_RECHECK_SECONDS)
+        if outcome and (outcome.error_kind == "budget"
+            or outcome.error_kind == "pacing") then
+            -- No duration was sent; retry shortly, retaining the capped window.
+            local delay = TICK_BUDGET_RECHECK_SECONDS
+            if outcome.error_kind == "pacing" and PluginUtil
+                and type(PluginUtil.pacing_wait_seconds) == "function" then
+                delay = math.max(delay,
+                    PluginUtil.pacing_wait_seconds(outcome.error) or 0)
+            end
+            self:_schedule_next(generation, task, delay)
             return
         end
         self:_apply_outcome(outcome)
@@ -1049,8 +1056,9 @@ function ReadReport:_apply_outcome(outcome)
         self:_record_success({ synckey = outcome.has_synckey and true or nil })
         return true
     end
-    if outcome.error_kind == "budget" then
-        -- Pre-send context deferral is not a failed report; the next window is still capped.
+    if outcome.error_kind == "budget" or outcome.error_kind == "pacing" then
+        -- Pre-send context deferral / transport pacing is not a failed report;
+        -- no HTTP request was made and the next window is still capped.
         return false
     end
     -- No offline persistence: a window whose outcome failed or stayed
@@ -1196,6 +1204,15 @@ function ReadReport:_run_pipeline(book_id, opts)
             chapter_offset = book.chapter_offset,
             progress = book.progress,
         }
+        return outcome
+    end
+    -- A pacing defer means NO HTTP request was sent. Treat it as a short
+    -- scheduling signal, not a transport failure: do not advance the
+    -- watermark, increment the failure streak, or reset link/session state.
+    if not ok and PluginUtil and type(PluginUtil.is_pacing_wait_error) == "function"
+        and PluginUtil.is_pacing_wait_error(result) then
+        outcome.error = tostring(result)
+        outcome.error_kind = "pacing"
         return outcome
     end
     local failure = ok and response_summary(self.client, result, http_code)

@@ -868,6 +868,10 @@ function Content.save_chapter_epub(settings, book, chapter, xhtml, assets, css)
         end
         table.insert(asset_entries, { name = "OEBPS/" .. asset.href, data = asset_data })
     end
+    if type(xhtml) ~= "string" or #xhtml == 0 then
+        error("missing required EPUB input (chapter body): "
+            .. tostring(chapter.chapterUid or title), 0)
+    end
     local chapter_xhtml = [[<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="zh-CN">
@@ -892,11 +896,12 @@ function Content.save_chapter_epub(settings, book, chapter, xhtml, assets, css)
 </metadata>
 <manifest>
 <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="toc" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
 <item id="style" href="style.css" media-type="text/css"/>
 <item id="chapter" href="text/chapter.xhtml" media-type="application/xhtml+xml"/>
 ]] .. table.concat(manifest_assets, "\n") .. [[
 </manifest>
-<spine>
+<spine toc="toc">
 <itemref idref="chapter"/>
 </spine>
 </package>]]
@@ -910,11 +915,25 @@ function Content.save_chapter_epub(settings, book, chapter, xhtml, assets, css)
 </body>
 </html>]]
     css = css or [[body { line-height: 1.7; margin: 5%; } img { max-width: 100%; }]]
+    local ncx = [[<?xml version="1.0" encoding="utf-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+<head>
+<meta name="dtb:uid" content="weread-]] .. xml_escape(book_id) .. [[-]] .. xml_escape(chapter.chapterUid or "chapter") .. [["/>
+<meta name="dtb:depth" content="1"/>
+<meta name="dtb:totalPageCount" content="0"/>
+<meta name="dtb:maxPageNumber" content="0"/>
+</head>
+<docTitle><text>]] .. xml_escape(title) .. [[</text></docTitle>
+<navMap>
+<navPoint id="chapter-1" playOrder="1"><navLabel><text>]] .. xml_escape(title) .. [[</text></navLabel><content src="text/chapter.xhtml"/></navPoint>
+</navMap>
+</ncx>]]
     local entries = {
         { name = "mimetype", data = "application/epub+zip" },
         { name = "META-INF/container.xml", data = [[<?xml version="1.0" encoding="utf-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>]] },
         { name = "OEBPS/content.opf", data = opf },
         { name = "OEBPS/nav.xhtml", data = nav },
+        { name = "OEBPS/toc.ncx", data = ncx },
         { name = "OEBPS/style.css", data = css },
         { name = "OEBPS/text/chapter.xhtml", data = chapter_xhtml },
     }
