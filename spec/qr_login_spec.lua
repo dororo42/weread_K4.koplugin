@@ -551,29 +551,6 @@ describe("QRLogin request budget (BUG-15)", function()
     end)
 end)
 
--- V2 §7.4: first login entry must disclose the third-party-plugin risk.
-describe("QRLogin risk notice (release checklist)", function()
-    before_each(reset_ui_calls)
-
-    it("shows a one-time transient risk notice before any network request", function()
-        local notices = {}
-        local obj = setmetatable({
-            host = {
-                isNetworkOnline = function() return false end,
-                showOffline = function() end,
-                showTransientInfo = function(_, text, timeout)
-                    notices[#notices + 1] = { text = text, timeout = timeout }
-                end,
-            },
-        }, { __index = QRLogin })
-        obj:start()
-        obj:start()
-        assert.equals(1, #notices)
-        assert.is_not_nil(notices[1].text:find("account suspension", 1, true))
-        assert.equals(6, notices[1].timeout)
-    end)
-end)
-
 describe("QRLogin device identity does not reseed global random (review 2026-12-14)", function()
     it("generates an id via the module-local PRNG", function()
         local dir = "/tmp/weread-qr-device-id-test"

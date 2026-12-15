@@ -479,15 +479,6 @@ function QRLogin:cancel()
 end
 
 function QRLogin:start()
-    -- V2 §7.4: show an actionable risk notice once per process before the
-    -- first login/network request. It is transient so K4 users keep the
-    -- documented Back/Menu exit path and no extra confirmation is required.
-    if not self._risk_notice_shown then
-        self._risk_notice_shown = true
-        self.host:showTransientInfo(_(
-            "Third-party WeRead plugins may risk account suspension. "
-            .. "Use the official app or Kindle browser web reader if you need a supported path."), 6)
-    end
     if not self.host:isNetworkOnline() then
         self.host:showOffline(_("QR login"))
         return

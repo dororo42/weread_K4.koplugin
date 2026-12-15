@@ -65,8 +65,8 @@ The following fixes address confirmed findings in the 2026-12-13 audit report; t
 
 - 发布验收补齐：关闭上传在进程内按账号+书籍单飞，EPUB 发布前独立解析 ZIP 中央目录并核对 OPF manifest/spine 引用，续传首批扫描纳入统一异常收尾，QR 轮询区分调度 tick 与实际请求并在 pacing 冷却期不发包。
   Release-gate closure: close uploads are process-wide single-flight per account+book; EPUB publishing parses the ZIP central directory independently and validates OPF manifest/spine references; the first resume-scan batch shares the guarded error path; QR polling separates timer ticks from HTTP requests and sends nothing during pacing cooldowns.
-- 文本响应改为端点级预算（login/report/content/mp/default）；Base64 交换阶段在 LuaJIT 使用单个 FFI 缓冲区、纯 Lua 5.1 回退字节表；首次登录显示一次性第三方插件账号风险提示。
-  Text responses use endpoint-scaled budgets (login/report/content/mp/default); Base64 swap staging uses one FFI buffer on LuaJIT with a pure Lua 5.1 byte-table fallback; first login shows a one-time third-party-plugin account risk notice.
+- 文本响应改为端点级预算（login/report/content/mp/default）；Base64 交换阶段在 LuaJIT 使用单个 FFI 缓冲区、纯 Lua 5.1 回退字节表。
+  Text responses use endpoint-scaled budgets (login/report/content/mp/default); Base64 swap staging uses one FFI buffer on LuaJIT with a pure Lua 5.1 byte-table fallback.
 
 ### 补充 / Addendum（2026-12-14，随 v9.15 条目补充，不单独发版 / folded into this entry, no separate release）
 
