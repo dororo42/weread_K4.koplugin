@@ -215,9 +215,9 @@
     },
     "weread/ui/library.lua": {
       "specs": [
-        "spec/library_shelf_refresh_spec.lua"
-      ],
-      "reason": "KOReader bookshelf UI: in-place background-sync refresh is covered by a behavior-level spec; remaining presentation over weread.lib.book_store/content is spec-covered or verified on device."
+        "spec/library_shelf_refresh_spec.lua",
+        "spec/book_detail_cache_spec.lua"
+      ]
     },
     "weread/ui/login_hint.lua": {
       "specs": [

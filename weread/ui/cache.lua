@@ -813,8 +813,40 @@ function M:isSafeCachePath(path)
     return normalized
 end
 
+-- 2026-12-16: a book can hold BOTH a full-book EPUB and safe-mode chapter
+-- EPUBs. rmdir_recursive(book_dir) misses chapter files whose recorded paths
+-- were remapped outside that directory. Delete every explicitly recorded cache
+-- file first, still gated by isSafeCachePath, then remove the book directory.
+local function remove_recorded_cache_files(self, record)
+    if type(record) ~= "table" then return end
+    local seen, candidates = {}, {}
+    for _, key in ipairs({ "cached_full_book", "cached_file" }) do
+        local path = record[key]
+        if type(path) == "string" and path ~= "" and not seen[path] then
+            seen[path] = true
+            candidates[#candidates + 1] = path
+        end
+    end
+    for _uid, path in pairs(record.cached_chapters or {}) do
+        if type(path) == "string" and path ~= "" and not seen[path] then
+            seen[path] = true
+            candidates[#candidates + 1] = path
+        end
+    end
+    for _i, path in ipairs(candidates) do
+        local target = self:isSafeCachePath(path)
+        if target then
+            pcall(os.remove, target)
+        else
+            logger.warn("refusing to delete unsafe cached file path:",
+                tostring(path))
+        end
+    end
+end
+
 function M:clearBookCache(book_id)
     local books = self.settings:get("books", {})
+    remove_recorded_cache_files(self, books[book_id])
     local cache_dir = Content.book_resolved_dir(self.settings, book_id, books[book_id])
     local target = self:isSafeCachePath(cache_dir)
     if target then
@@ -841,6 +873,7 @@ function M:clearAllMPCache()
     local removed = false
     for book_id, book in pairs(books) do
         if WeRead.is_mp_book(book_id) then
+            remove_recorded_cache_files(self, book)
             local candidate = Content.book_resolved_dir(self.settings, book_id, book)
             local target = self:isSafeCachePath(candidate)
             if target then
@@ -864,6 +897,7 @@ end
 function M:clearAllCache()
     local books = self.settings:get("books", {})
     for book_id, book in pairs(books) do
+        remove_recorded_cache_files(self, book)
         local candidate = Content.book_resolved_dir(self.settings, book_id, book)
         local target = self:isSafeCachePath(candidate)
         if target then

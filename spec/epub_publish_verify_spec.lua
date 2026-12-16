@@ -29,7 +29,6 @@ package.preload["ffi/archiver"] = function()
                 return {
                     open = function(self, path)
                         self._path = path
-                        os.execute("mkdir -p '" .. path:match("^(.*)/[^/]+$"):gsub("'", "'\\''") .. "'")
                         local f = assert(io.open(path, "wb"))
                         f:write("stub")
                         f:close()

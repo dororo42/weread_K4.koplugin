@@ -91,6 +91,13 @@ The following fixes address confirmed findings in the 2026-12-13 audit report; t
 - pacing defer 不再被计为失败：新增共享解析 helper；阅读上报保留窗口并短延期，下载步骤按服务端要求重排并设上限；网关 API 按接口设置响应上限（shelf/chapterinfo 16MiB、stats/search 8MiB、book info/progress 更低），release workflow 两个 job 固定到同一 SHA。
   Pacing defers are no longer counted as failures: a shared parser keeps read-report windows and reschedules download steps with a bounded retry; gateway APIs get per-endpoint response ceilings (shelf/chapterinfo 16MiB, stats/search 8MiB, lower for info/progress), and both release jobs are pinned to the verified SHA.
 
+### 补充 / Addendum（2026-12-16，随 v9.15 条目补充，不单独发版 / folded into this entry, no separate release）
+
+- 修复安全模式分章缓存的详情展示：书籍详情现在把任何有效缓存（整本 EPUB 或章节 EPUB）识别为“已缓存”，可从“打开缓存书籍”进入首个有效缓存；章节下载完成后会原地刷新书籍详情菜单。
+  Fix safe-mode partial-cache display: book details now treat any valid cache (whole-book or chapter EPUB) as cached, open the first valid cached file, and refresh the detail menu after chapter downloads complete.
+- 整本缓存优先：整本 EPUB 与分章缓存共存时，目录标记、章节打开/跳转、云端进度跳章均优先使用整本 EPUB，并按目录索引跳转到目标章节，避免切到未单独下载的章节。清除本书/全部缓存会显式删除 `cached_full_book`、`cached_file` 与所有 `cached_chapters` 记录路径，同时保留缓存根目录安全校验。
+  Whole-book cache priority: when both cache types exist, chapter markers, open/jump flows and cloud-progress jumps use the full EPUB and jump by catalog index. Cache clearing explicitly removes `cached_full_book`, legacy `cached_file` and every `cached_chapters` path while retaining root-path safety checks.
+
 ## [v9.14] - 2026-12-02
 
 ### Fixed / 修复

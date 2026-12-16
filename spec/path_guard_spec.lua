@@ -291,3 +291,56 @@ describe("CacheUI.copy_tree failure propagation (BUG-14)", function()
         assert.is_not_nil(err:find("cannot read", 1, true))
     end)
 end)
+
+-- 2026-12-16: clearing one book must remove BOTH safe-mode chapter EPUBs and
+-- a full-book EPUB, including when they live under different safe paths in
+-- the same cache root.
+describe("CacheUI.clearBookCache dual-mode paths", function()
+    it("removes full, legacy and chapter cache files", function()
+        local removed = {}
+        local saved_remove = os.remove
+        rawset(os, "remove", function(path)
+            removed[path] = true
+            return true
+        end)
+        local saved_dir = os.rename
+        rawset(os, "rename", function() return true end)
+        local lfs = {
+            dir = function() return function() return nil end end,
+            attributes = function() return nil end,
+            rmdir = function() return true end,
+        }
+        package.loaded["libs/libkoreader-lfs"] = lfs
+        local record = {
+            cached_full_book = ROOT .. "/B1/B1.epub",
+            cached_file = ROOT .. "/B1/legacy.epub",
+            cached_chapters = {
+                ["1"] = ROOT .. "/B1/ch1.epub",
+                ["2"] = ROOT .. "/other/ch2.epub",
+            },
+        }
+        local settings = {
+            cache_dir = ROOT,
+            get = function(_self, key, default)
+                if key == "books" then return { B1 = record } end
+                return default
+            end,
+            remove_book = function() end,
+            flush = function() end,
+        }
+        local plugin = setmetatable({
+            settings = settings,
+            refreshShelfCacheIndicators = function() end,
+        }, { __index = CacheUI })
+
+        plugin:clearBookCache("B1")
+        rawset(os, "remove", saved_remove)
+        rawset(os, "rename", saved_dir)
+        for _, path in ipairs({
+            record.cached_full_book, record.cached_file,
+            record.cached_chapters["1"], record.cached_chapters["2"],
+        }) do
+            assert.is_true(removed[path], "not removed: " .. path)
+        end
+    end)
+end)

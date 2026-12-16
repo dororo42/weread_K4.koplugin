@@ -508,16 +508,22 @@ function M:showBookMenu(book)
 
         local saved_books = self.settings:get("books", {})
         local saved = saved_books[book_id]
-        local cached_path = self:getFullBookCachePath(saved or book)
-        local is_cached = file_exists(cached_path)
-        local has_cache = self:bookRecordHasDownload(saved or book)
-        book.cached_full_book = is_cached and cached_path or nil
+        local record = saved or book
+        -- 2026-12-16: Safe mode only produces cached_chapters (no full-book
+        -- EPUB). "Open cached book" must therefore accept ANY resolvable
+        -- cached path, otherwise a successful partial download is reported
+        -- as "Not cached" forever.
+        local cached_path = self:resolveCachedPath(record)
+        local is_cached = cached_path ~= nil
+        local has_cache = self:bookRecordHasDownload(record)
+        local full_book_path = self:getFullBookCachePath(record)
+        book.cached_full_book = full_book_path
 
         table.insert(items, {
             text = _("Chapter list"),
             post_text = book.chapters and T(_("%1 chapters"), tostring(#book.chapters)) or _("Not loaded"),
             callback = self:safeCallback(_("Chapter list"), function()
-                self:showChapterList(book)
+                self:showChapterList(book, refresh)
             end),
         })
         if has_cache then
@@ -540,7 +546,7 @@ function M:showBookMenu(book)
             post_text = is_cached and _("Cached") or _("Not cached"),
             enabled_func = function() return is_cached end,
             callback = self:safeCallback(_("Open cached book"), function()
-                self:openCachedBook(book)
+                self:openFile(self:resolveCachedPath(self.settings:get("books", {})[book_id] or book))
             end),
         })
         table.insert(items, {
@@ -849,12 +855,13 @@ function M:loadChapters(book, callback, force_refresh)
     end)
 end
 
-function M:showChapterList(book)
+function M:showChapterList(book, on_cache_changed)
     local menu
     local function buildItems(chapters)
         local items = {}
         local perpage = list_items_per_page()
         local chapters_per_page = math.max(1, perpage - 2)
+        local full_book = self:getFullBookCachePath(book)
         local function appendActions()
             items[#items + 1] = {
                 text = _("[Action] Refresh chapter list"),
@@ -880,6 +887,7 @@ function M:showChapterList(book)
                             local refreshed_items = buildItems(chapters)
                             menu:switchItemTable(nil, refreshed_items, -1)
                         end
+                        if on_cache_changed then on_cache_changed() end
                     end)
                 end),
             }
@@ -898,9 +906,12 @@ function M:showChapterList(book)
                     book.cached_chapters[tostring(chapter_uid)] = nil
                     cached = nil
                 end
+                -- Whole-book cache contains every chapter; do not mark only
+                -- the legacy individually cached subset.
+                local is_cached = full_book or (cached and file_exists(cached))
                 items[#items + 1] = {
                     text = chapter.title or T(_("Chapter %1"), tostring(chapter_uid)),
-                    mandatory = cached and _("Cached")
+                    mandatory = is_cached and _("Cached")
                         or T(_("%1 words"), tostring(chapter.wordCount or 0)),
                     callback = self:safeCallback(chapter.title or _("Chapter"), function()
                         -- v5.0 fix: close the chapter list before jumping. The
@@ -926,6 +937,7 @@ end
 
 function M:showChapterDownloadSelection(book, chapters, on_downloaded)
     local selected = {}
+    local full_book = self:getFullBookCachePath(book)
     local menu
     local function selectedChapters()
         local result = {}
@@ -979,7 +991,7 @@ function M:showChapterDownloadSelection(book, chapters, on_downloaded)
             local chapter = chapters[chapter_index]
             local uid = tostring(chapter.chapterUid or chapter.chapterId or chapter_index)
             local cached = book.cached_chapters and book.cached_chapters[uid]
-            local is_cached = file_exists(cached)
+            local is_cached = full_book or file_exists(cached)
             items[#items + 1] = {
                 text_func = function()
                     local marker = selected[uid] and "[✓] " or "[  ] "
@@ -1022,105 +1034,74 @@ function M:openFile(path)
     end
 end
 
-function M:openCachedBook(book)
-    self:openFile(self:getFullBookCachePath(book))
+-- 2026-12-16: whole-book cache always wins over per-chapter EPUBs. If a
+-- legacy chapter cache exists alongside a full book, opening the chapter file
+-- would lose all other chapters and make "next chapter" appear undownloaded.
+local function remember_pending_chapter_goto(book, chapter)
+    local chapter_uid = chapter.chapterUid or chapter.chapterId
+    local uid = tostring(chapter_uid)
+    if type(book.chapters) ~= "table" then return end
+    for i, ch in ipairs(book.chapters) do
+        if tostring(ch.chapterUid or ch.chapterId) == uid then
+            local shared = GlobalState.get("pending_chapter_goto")
+            if type(shared) ~= "table" then
+                shared = {}
+                GlobalState.set("pending_chapter_goto", shared)
+            end
+            shared.data = {
+                book_id = tostring(book.book_id or book.bookId or ""),
+                index = i,
+                title = chapter.title,
+                total = #book.chapters,
+            }
+            return
+        end
+    end
 end
 
--- Open a chapter, preferring its cached file and falling back to a download.
+function M:openCachedBook(book)
+    -- Safe-mode partial caches have no full-book EPUB; open the first valid
+    -- cached chapter instead of treating them as "not cached".
+    self:openFile(self:resolveCachedPath(book))
+end
+
+-- Open a chapter. Whole-book cache wins over per-chapter caches so switching
+-- between downloaded and previously individual-only chapters stays inside one
+-- complete book.
 function M:openChapter(book, chapter)
+    local full_book = self:getFullBookCachePath(book)
+    if full_book then
+        remember_pending_chapter_goto(book, chapter)
+        self:openFile(full_book)
+        return
+    end
     local chapter_uid = chapter.chapterUid or chapter.chapterId
     local cached = book.cached_chapters and book.cached_chapters[tostring(chapter_uid)]
     if cached and file_exists(cached) then
         self:openFile(cached)
-    elseif self:getFullBookCachePath(book) then
-        -- Whole-book cache: this chapter lives inside the combined EPUB, so it
-        -- is already downloaded — open the full book instead of re-downloading
-        -- the chapter as a separate file. v5.0: record the chapter's catalog
-        -- index + title for the onReaderReady TOC-based jump (see
-        -- jumpToChapter).
-        local uid = tostring(chapter_uid)
-        if type(book.chapters) == "table" then
-            for i, ch in ipairs(book.chapters) do
-                if tostring(ch.chapterUid or ch.chapterId) == uid then
-                    -- v5.0 fix: store in _G (see jumpToChapter). 原#2 收口
-                    -- (2026-09-05): via the shared global_state slot.
-                    local shared = GlobalState.get("pending_chapter_goto")
-                    if type(shared) ~= "table" then
-                        shared = {}
-                        GlobalState.set("pending_chapter_goto", shared)
-                    end
-                    shared.data = {
-                        book_id = tostring(book.book_id or book.bookId or ""),
-                        index = i,
-                        title = chapter.title,
-                        total = #book.chapters,
-                    }
-                    break
-                end
-            end
-        end
-        self:openFile(self:getFullBookCachePath(book))
     elseif self.downloader:promotePrefetch(book, chapter) then
-        -- The downloader promotes the background task to a visible progress
-        -- dialog and opens the chapter as soon as the same task completes.
         return
     else
         self:downloadChapterAndRead(book, chapter)
     end
 end
 
--- Jump to a chapter (chapter-list "jump" semantics): open the cached file if
--- present, otherwise download it and open automatically when done — no
--- confirmation dialog, unlike openChapter's download-and-read flow.
+-- Jump to a chapter (chapter-list "jump" semantics): open the whole-book cache
+-- when available, otherwise an individual cached chapter, otherwise download.
 function M:jumpToChapter(book, chapter)
+    local full_book = self:getFullBookCachePath(book)
+    if full_book then
+        remember_pending_chapter_goto(book, chapter)
+        self:openFile(full_book)
+        return true
+    end
     local chapter_uid = chapter.chapterUid or chapter.chapterId
     local cached = book.cached_chapters and book.cached_chapters[tostring(chapter_uid)]
     if cached and file_exists(cached) then
         self:openFile(cached)
         return true
     end
-    -- Whole-book cache: the chapter is already inside the combined EPUB, so
-    -- open it rather than re-downloading the chapter as a new file. v4.5:
-    -- record the target chapter file so onReaderReady can GotoLink into it
-    -- once the full book has finished loading (openFile alone would land on
-    -- the previous reading position).
-    local full_book = self:getFullBookCachePath(book)
-    if full_book then
-        -- v5.0: record the chapter's catalog index + title so onReaderReady
-        -- can locate it via the document TOC (built at download time from the
-        -- same chapter list, so TOC entries map 1:1 to catalog chapters).
-        -- GotoLink{file=...} is NOT supported by KOReader's crengine
-        -- onGotoLink (xpointer-only; a nil xpointer jumps to page 1).
-        local uid = tostring(chapter_uid)
-        if type(book.chapters) == "table" then
-            for i, ch in ipairs(book.chapters) do
-                if tostring(ch.chapterUid or ch.chapterId) == uid then
-                    -- v5.0 fix: store the pending jump cross-instance.
-                    -- openFile() rebuilds the ReaderUI (and this plugin
-                    -- instance), so an instance field would die with the old
-                    -- reader before the new one can consume it. 原#2 收口
-                    -- (2026-09-05): via the shared global_state slot.
-                    local shared = GlobalState.get("pending_chapter_goto")
-                    if type(shared) ~= "table" then
-                        shared = {}
-                        GlobalState.set("pending_chapter_goto", shared)
-                    end
-                    shared.data = {
-                        book_id = tostring(book.book_id or book.bookId or ""),
-                        index = i,
-                        title = chapter.title,
-                        total = #book.chapters,
-                    }
-                    break
-                end
-            end
-        end
-        self:openFile(full_book)
-        return true
-    end
     if self.downloader:promotePrefetch(book, chapter) then
-        -- Already being prefetched: promote to a visible dialog; it will open
-        -- automatically on completion.
         return true
     end
     self.downloader:start(book, { chapter }, "chapter", {
@@ -1138,6 +1119,14 @@ end
 function M:openProgressTargetChapter(book, chapter)
     if type(book) ~= "table" or type(chapter) ~= "table" then
         return false, "target_chapter_unavailable"
+    end
+    local full_book = self:getFullBookCachePath(book)
+    if full_book then
+        -- The full EPUB already contains every chapter; jump by catalog index
+        -- instead of claiming the target chapter is missing.
+        remember_pending_chapter_goto(book, chapter)
+        self:openFile(full_book)
+        return true
     end
     local chapter_uid = chapter.chapterUid or chapter.chapterId
     local cached = chapter_uid and book.cached_chapters
