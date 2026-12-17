@@ -98,6 +98,13 @@ The following fixes address confirmed findings in the 2026-12-13 audit report; t
 - 整本缓存优先：整本 EPUB 与分章缓存共存时，目录标记、章节打开/跳转、云端进度跳章均优先使用整本 EPUB，并按目录索引跳转到目标章节，避免切到未单独下载的章节。清除本书/全部缓存会显式删除 `cached_full_book`、`cached_file` 与所有 `cached_chapters` 记录路径，同时保留缓存根目录安全校验。
   Whole-book cache priority: when both cache types exist, chapter markers, open/jump flows and cloud-progress jumps use the full EPUB and jump by catalog index. Cache clearing explicitly removes `cached_full_book`, legacy `cached_file` and every `cached_chapters` path while retaining root-path safety checks.
 
+### 补充 / Addendum（2026-12-17，随 v9.15 条目补充，不单独发版 / folded into this entry, no separate release）
+
+- 修复阅读中偶发“登录已过期”假阳性：`succ=1` 但完全无 Set-Cookie 的 K4 瞬态续期响应归为 stale，不再计为认证失败；短 wr_skey、HTTP 401/403 与明确 invalid session 仍判真过期。续期成功会清除认证确认计数并解除过期状态，中文提示改为“登录状态异常，请检查网络或重新扫码”。
+  Fix intermittent false "login expired" hints: K4's transient `succ=1` renewal response with no Set-Cookie is now stale instead of expired; stub wr_skey, HTTP 401/403 and explicit invalid-session responses remain true expiry. Successful renewals clear the auth strike and latch, and Chinese UI wording now asks users to check the network or rescan instead of asserting expiry.
+- 重启后若持久化页脚异常提示仍在，首次成功上报会触发恢复清理；保留真正过期提示跨重启显示，避免把旧状态当作当前会话结论。
+  A persisted footer hint after restart is cleared by the first accepted report, while a genuinely expired session hint remains visible across restart instead of being treated as proof about the new session.
+
 ## [v9.14] - 2026-12-02
 
 ### Fixed / 修复

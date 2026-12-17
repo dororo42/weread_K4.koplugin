@@ -60,13 +60,13 @@ local zh = {
     ["Please scan within 5 minutes. The dialog will close automatically on timeout."] = "请在 5 分钟内扫码，超时将自动关闭。",
     ["The verification code has expired. Please try again."] = "验证码已失效，请重新扫码。",
     -- K4 v6.0 post-release fixes (P1-C/P2-F, 2026-09-18): expired-session surfacing.
-    ["WeRead session expired: please re-login (scan the QR code)"] = "微信读书登录已过期，请重新扫码登录",
-    ["Session expired: please re-login (scan the QR code)"] = "登录已过期：请重新扫码登录",
-    ["Session: expired (re-login required)"] = "会话：已过期（需重新登录）",
+    ["WeRead session expired: please re-login (scan the QR code)"] = "微信读书登录状态异常，请检查网络或重新扫码",
+    ["Session expired: please re-login (scan the QR code)"] = "登录状态异常：请检查网络或重新扫码",
+    ["Session: expired (re-login required)"] = "会话：状态异常（请检查网络或重新扫码）",
     ["Session: active"] = "会话：正常",
     ["Reporting paused after repeated failures; it resumes on network recovery or re-login."] = "连续失败已暂停上报，网络恢复或重新登录后自动继续。",
     -- P1-C §六·3 (2026-09-18): short footer hint text (static display form).
-    ["WeRead login expired"] = "微信读书登录已过期",
+    ["WeRead login expired"] = "微信读书登录状态异常",
     ["Incorrect verification code."] = "验证码不正确。",
     ["Unknown login response"] = "未知登录响应",
     -- B5 (2026-09-16): captive portal classification for an empty login UID.
@@ -81,7 +81,7 @@ local zh = {
     ["Unknown account"] = "未知账号",
     ["Not logged in"] = "未登录",
     ["Logged in · %1"] = "已经登录 · %1",
-    ["Session expired · %1"] = "会话已过期 · %1",
+    ["Session expired · %1"] = "会话状态异常 · %1",
     ["Clear account"] = "清除账户",
     ["WeRead login successful.\n\nAccount: %1\nCookie: %2\nOfficial API key: %3"] = "微信读书登录成功。\n\n账号：%1\nCookie：%2\n官方 API Key：%3",
     ["No official API key was returned. This account has not enabled WeRead Skill.\n\nOpen WeRead app → Me → Settings → WeRead Skill → Get API Key, then scan again."] = "未返回官方 API Key，说明当前账号尚未开通微信读书 Skill。\n\n请打开微信读书 App → 我 → 设置 → 微信读书 Skill → 获取 API Key，生成后重新扫码登录。此次登录未保存任何凭证。",

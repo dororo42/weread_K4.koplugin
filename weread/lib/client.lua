@@ -864,18 +864,20 @@ function Client:renew_cookie()
         -- surface it as expired so the caller (and the UI) asks for a
         -- fresh login instead of announcing success.
         if not skey_usable then
-            outcome.status = "expired"
-            -- 2026-12-05: keep the "expired" classification (do not weaken
-            -- the guard) but record WHICH shape was seen. A genuinely dead
-            -- session returned a stub-length wr_skey on K5; a transient
-            -- auth glitch on K4 showed "no usable key" without any
-            -- Set-Cookie and then succeeded ~1 minute later with no
-            -- re-login. The distinction is diagnostic only.
-            local detail = skey_value == nil
-                and "no Set-Cookie header"
-                or ("stub-length wr_skey (" .. tostring(#skey_value) .. " chars)")
-            error("Cookie renewal rejected (expired): renewal returned succ=1 "
-                .. "with " .. detail .. " (no usable session key)")
+            -- 2026-12-17: a genuinely dead session returns a stub-length
+            -- wr_skey (K5); a transient K4 auth glitch returns succ=1 with
+            -- NO Set-Cookie at all and succeeds ~1 minute later without a
+            -- re-login. Treat only the former as expired; the latter is a
+            -- stale rejection and must not count toward the session-expiry
+            -- latch. A Set-Cookie present without wr_skey is still expired.
+            local no_cookie = skey_value == nil and set_cookie == nil
+            outcome.status = no_cookie and "stale" or "expired"
+            local detail = no_cookie and "no Set-Cookie header"
+                or (skey_value == nil and "no wr_skey in Set-Cookie header"
+                    or ("stub-length wr_skey (" .. tostring(#skey_value) .. " chars)"))
+            error("Cookie renewal rejected (" .. outcome.status .. "): renewal "
+                .. "returned succ=1 with " .. detail
+                .. " (no usable session key)")
         end
         outcome.status = "replaced"
     else

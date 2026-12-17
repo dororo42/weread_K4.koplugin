@@ -425,8 +425,8 @@ end)
 -- server-side dead session (-2012), handing back a stub-length wr_skey that
 -- every later request rejects. Classification must NOT treat that as
 -- "replaced" — the UI said "cookie renewed" while the session stayed dead.
-describe("B2 renewal false-positive guard (2026-11-10)", function()
-    it("treats succ=1 with NO set-cookie as expired (not replaced)", function()
+describe("B2 renewal false-positive guard (2026-11-10; refined 2026-12-17)", function()
+    it("treats succ=1 with NO set-cookie as stale (transient K4 shape)", function()
         local client = new_client(function(c)
             c.post_json = function()
                 return { succ = true }, 200, {}
@@ -434,7 +434,7 @@ describe("B2 renewal false-positive guard (2026-11-10)", function()
         end)
         local ok, err = pcall(function() client:renew_cookie() end)
         assert.is_false(ok)
-        assert.equals("expired", tostring(err):match("Cookie renewal rejected %((%a+)%)"))
+        assert.equals("stale", tostring(err):match("Cookie renewal rejected %((%a+)%)"))
         assert.is_true(tostring(err):find("no Set-Cookie header", 1, true) ~= nil)
     end)
 
@@ -482,5 +482,34 @@ describe("B2 renewal false-positive guard (2026-11-10)", function()
         assert.equals("stale", tostring(err):match("Cookie renewal rejected %((%a+)%)"))
         assert.is_not_nil(stored)
         assert.equals("BRANDNEWKEY12345678", stored.cookies and stored.cookies.wr_skey)
+    end)
+end)
+
+describe("K4 transient renewal response (2026-12-17)", function()
+    teardown(function() __CLEAR_WEREAD() end)
+
+    it("treats succ=1 without any Set-Cookie as stale, not expired", function()
+        local client = new_client(function(c)
+            c.post_json = function()
+                return { succ = true, synckey = 1 }, 200, {}
+            end
+        end)
+        local ok, err = pcall(function() client:renew_cookie() end)
+        assert.is_false(ok)
+        assert.equals("stale", tostring(err):match("Cookie renewal rejected %((%a+)%)"))
+        assert.is_not_nil(tostring(err):find("no Set%-Cookie header", 1))
+    end)
+
+    it("still treats a stub-length wr_skey as expired", function()
+        local client = new_client(function(c)
+            c.post_json = function()
+                return { succ = true, synckey = 1 }, 200,
+                    { ["set-cookie"] = "wr_skey=SHORT; Path=/" }
+            end
+        end)
+        local ok, err = pcall(function() client:renew_cookie() end)
+        assert.is_false(ok)
+        assert.equals("expired", tostring(err):match("Cookie renewal rejected %((%a+)%)"))
+        assert.is_not_nil(tostring(err):find("stub%-length", 1))
     end)
 end)

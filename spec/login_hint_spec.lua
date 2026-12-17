@@ -218,3 +218,24 @@ describe("login_hint", function()
         end)
     end)
 end)
+
+
+describe("Session hint wording (2026-12-17)", function()
+    it("uses a non-definitive Chinese footer message", function()
+        -- Other specs may leave a stub in package.loaded; load the real
+        -- module explicitly and restore the surrounding state afterwards.
+        local name = "weread.lib.i18n"
+        local saved_loaded, saved_preload = package.loaded[name], package.preload[name]
+        package.loaded[name], package.preload[name] = nil, nil
+        local I18n = require(name)
+        local saved_language = I18n.language
+        I18n.language = function() return "zh_CN" end
+        local footer = I18n.tr("WeRead login expired")
+        local text = I18n.tr("WeRead session expired: please re-login (scan the QR code)")
+        I18n.language = saved_language
+        package.loaded[name], package.preload[name] = saved_loaded, saved_preload
+        assert.equals("微信读书登录状态异常", footer)
+        assert.is_nil(text:find("已过期", 1, true))
+        assert.is_not_nil(text:find("检查网络", 1, true))
+    end)
+end)

@@ -232,6 +232,10 @@ function ReadReport:new(options)
         -- accepted report clears a latched session_expired (drives the
         -- footer login-hint teardown in main.lua).
         on_session_restored = options.on_session_restored,
+        -- 2026-12-17: host-provided check for a persisted footer hint that
+        -- outlived a KOReader restart. A successful report must clear it even
+        -- though the fresh in-memory session_expired latch starts false.
+        is_session_hint_active = options.is_session_hint_active,
         now = options.now or os.time,
         session_id = tostring({}) .. ":" .. tostring((options.now or os.time)()),
         -- K4：禁用子进程 fork（fork 导致 UI 卡顿 0.5-3s），全部上传走
@@ -387,8 +391,9 @@ function ReadReport:resolve_target()
     return nil, nil, "document_not_weread"
 end
 
-function ReadReport:_set_error(err, kind, prefix)
+function ReadReport:_set_error(err, kind, prefix, options)
     kind = kind or "error"
+    options = options or {}
     local message = tostring(err)
     self.last_error = message
     self.last_error_kind = kind
@@ -412,7 +417,11 @@ function ReadReport:_set_error(err, kind, prefix)
     -- or any non-auth failure clears the confirmation streak.
     local auth_shaped = kind == "auth" or kind == "renewal_expired"
         or kind == "authentication"
-    if auth_shaped then
+    if auth_shaped and options.suppress_auth_strike then
+        -- A successful renewal proves the credentials were recovered; the
+        -- original rejected window is discarded but must not confirm expiry.
+        self.auth_strikes = 0
+    elseif auth_shaped then
         self.auth_strikes = (self.auth_strikes or 0) + 1
         if self.auth_strikes >= 2 and not self.session_expired then
             self.session_expired = true
@@ -502,8 +511,12 @@ function ReadReport:_record_success(result)
     -- an accepted report proves session and link are healthy.
     self.failure_streak_paused = false
     local was_session_expired = self.session_expired == true
+    local hint_active = type(self.is_session_hint_active) == "function"
+        and self.is_session_hint_active() == true
     self.session_expired = false
-    if was_session_expired and type(self.on_session_restored) == "function" then
+    self.session_expired_at = nil
+    if (was_session_expired or hint_active)
+        and type(self.on_session_restored) == "function" then
         -- edge-triggered restore — only on the expired->healthy
         -- transition, so the footer hint teardown fires exactly once.
         pcall(self.on_session_restored)
@@ -1086,9 +1099,24 @@ function ReadReport:_apply_outcome(outcome)
         self.state = "blocked"
         return false
     end
+    -- 2026-12-17: successful renewal is a recovery signal even when this
+    -- window was rejected before the rotation. Reset the confirmation streak
+    -- before _set_error counts the original auth-shaped failure; otherwise a
+    -- transient -2012 followed by successful renewal can still latch.
+    if outcome.renewal_status == "replaced" then
+        self.auth_strikes = 0
+        if self.session_expired then
+            self.session_expired = false
+            self.session_expired_at = nil
+            if type(self.on_session_restored) == "function" then
+                pcall(self.on_session_restored)
+            end
+        end
+    end
     self:_set_error(outcome.error or "unknown report failure",
         outcome.error_kind or "error",
-        outcome.error_prefix)
+        outcome.error_prefix,
+        { suppress_auth_strike = outcome.renewal_status == "replaced" })
     return false
 end
 
@@ -1315,6 +1343,17 @@ function ReadReport:_run_pipeline(book_id, opts)
         return outcome
     end
     outcome.renewal_status = "replaced"
+    -- 2026-12-17: a successful cookie replacement is a recovery signal.
+    -- Do not let the ORIGINAL auth rejection count toward the expiry latch;
+    -- the current window was discarded, but credentials are healthy again.
+    self.auth_strikes = 0
+    if self.session_expired then
+        self.session_expired = false
+        self.session_expired_at = nil
+        if type(self.on_session_restored) == "function" then
+            pcall(self.on_session_restored)
+        end
+    end
     self:_mark_context_stale(book_id)
     return outcome
 end

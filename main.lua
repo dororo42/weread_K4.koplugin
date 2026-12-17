@@ -171,6 +171,9 @@ function WeReadPlugin:init()
         on_session_restored = function()
             pcall(LoginHint.hide, self.ui)
         end,
+        is_session_hint_active = function()
+            return LoginHint.is_active()
+        end,
         -- The report tick runs on the UI loop; use the link-state check here
         -- because NetworkMgr:isOnline() does a blocking DNS lookup.
         is_online = function()

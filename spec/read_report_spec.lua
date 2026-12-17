@@ -717,3 +717,55 @@ describe("ReadReport pacing defer (2026-12-15 review)", function()
         assert.is_false(report.session_expired)
     end)
 end)
+
+describe("ReadReport renewal recovery and persisted hint (2026-12-17)", function()
+    it("clears auth strikes when renewal actually replaces credentials", function()
+        local report = new_report()
+        report.auth_strikes = 1
+        report.session_expired = true
+        local restored = 0
+        report.on_session_restored = function() restored = restored + 1 end
+        report:_apply_outcome({
+            accepted = false,
+            reported_seconds = 30,
+            error = "temporary rejection; renewal=replaced",
+            error_kind = "auth",
+            renewal_status = "replaced",
+        })
+        assert.equals(0, report.auth_strikes,
+            "successful renewal must fully suppress the original auth strike")
+        assert.is_false(report.session_expired)
+        assert.equals(1, restored)
+    end)
+
+    it("fires restore when a persisted hint is active after restart", function()
+        local report = new_report()
+        local restored = 0
+        report.on_session_restored = function() restored = restored + 1 end
+        report.is_session_hint_active = function() return true end
+        report:_record_success({ synckey = true })
+        assert.equals(1, restored)
+    end)
+end)
+
+describe("Transient -2012 does not latch after stale renewal (2026-12-17)", function()
+    it("needs two real auth failures after a stale renewal", function()
+        local report = new_report()
+        local fired = 0
+        report.on_session_expired = function() fired = fired + 1 end
+        report:_apply_outcome({
+            accepted = false, reported_seconds = 30,
+            error = "temporary -2012; renewal=stale",
+            error_kind = "renewal_stale", renewal_status = "stale",
+        })
+        assert.equals(0, report.auth_strikes)
+        assert.is_false(report.session_expired)
+        report:_apply_outcome({
+            accepted = false, reported_seconds = 30,
+            error = "errCode=-2012", error_kind = "auth",
+        })
+        assert.equals(1, report.auth_strikes)
+        assert.is_false(report.session_expired)
+        assert.equals(0, fired)
+    end)
+end)
