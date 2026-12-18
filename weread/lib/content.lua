@@ -372,10 +372,15 @@ local EPUB_REQUIRED_ENTRIES = {
 local function validate_opf_references(opf, names)
     for _i, href in ipairs(opf_referenced_files(opf)) do
         local entry = "OEBPS/" .. href
-        if not names[entry] then
+        local value = names[entry]
+        if value == nil or value == false then
             return nil, "OPF references missing entry: " .. entry
         end
-        if (names[entry] or 0) <= 0 then
+        -- Callers use both a size map (central-directory parser and
+        -- write_epub) and a presence set (save_book_epub_streamed uses
+        -- `true`). Boolean `true` means "entry exists, size unknown"; only
+        -- numeric sizes can be checked for zero-length payloads.
+        if type(value) == "number" and value <= 0 then
             return nil, "OPF references empty entry: " .. entry
         end
     end

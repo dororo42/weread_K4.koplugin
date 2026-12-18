@@ -187,7 +187,7 @@ end)
 -- skeleton as the streamed whole-book path.
 describe("Content.save_chapter_epub package completeness", function()
     it("emits a TOC entry referenced by the OPF spine", function()
-        rawset(_G, "__EPUB_CHAPTER_TEST_DIR", os.tmpname() .. "-dir")
+        rawset(_G, "__EPUB_CHAPTER_TEST_DIR", "/tmp")
         local captured
         local saved_add = Content._verify_epub_references
         local saved_verify = Content.verify_epub_package
@@ -218,7 +218,7 @@ describe("Content.save_chapter_epub package completeness", function()
     end)
 
     it("fails closed when the spooled chapter body is missing", function()
-        rawset(_G, "__EPUB_CHAPTER_TEST_DIR", os.tmpname() .. "-dir")
+        rawset(_G, "__EPUB_CHAPTER_TEST_DIR", "/tmp")
         local settings = {
             get = function(_self, key, default)
                 if key == "cache_dir" then
@@ -232,5 +232,28 @@ describe("Content.save_chapter_epub package completeness", function()
                 { book_id = "B1", title = "Book" },
                 { chapterUid = 2, title = "Broken" }, nil, {}, "body{}")
         end)
+    end)
+end)
+
+describe("OPF reference names accept streamed boolean set (2026-12-18)", function()
+    local OPF = [[
+<manifest><item id="c1" href="text/chapter-001.xhtml"/></manifest>
+<spine><itemref idref="c1"/></spine>
+]]
+
+    it("accepts boolean presence values used by whole-book assembly", function()
+        local ok, err = Content._verify_epub_references(OPF, {
+            ["OEBPS/text/chapter-001.xhtml"] = true,
+        })
+        assert.is_true(ok)
+        assert.is_nil(err)
+    end)
+
+    it("still rejects numeric zero entries", function()
+        local ok, err = Content._verify_epub_references(OPF, {
+            ["OEBPS/text/chapter-001.xhtml"] = 0,
+        })
+        assert.is_nil(ok)
+        assert.is_not_nil(err:find("empty entry", 1, true))
     end)
 end)

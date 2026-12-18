@@ -3,6 +3,37 @@
 本文件记录微信读书 KOReader 插件（K4 分支）各版本的重要变更，条目采用中英双语，聚焦用户可见的功能与 Bug 修复。
 All notable changes are documented here in both Chinese and English, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v9.16] - 2026-12-16
+
+### Fixed / 修复
+
+- 修复关闭安全模式后整本 EPUB 下载失败：整本流式组装传入布尔存在集合，发布校验却按数值大小比较，触发 `attempt to compare boolean with number`；现在 OPF 校验同时接受数值大小与布尔存在值。
+  Fix whole-book EPUB download failure after Safe mode is disabled: streamed assembly passes a boolean presence set while verification compared it as a number; OPF checks now accept both numeric sizes and boolean presence values.
+- 修复 K4 FAT 文件系统上的凭据写入失败：chmod 成功但 stat 保留 755/777 时不再丢弃凭据，改为一次性告警并继续持久化；其他异常权限仍 fail-closed。
+  Fix credential writes on K4's FAT-like filesystem: a successful chmod followed by 755/777 no longer drops the write; it logs once and persists, while other unexpected modes still fail closed.
+- 大书架同步恢复：修复书架数量较大时刷新不完整的问题（客户端重定向处理配合书架刷新按批补齐）。
+  Large bookshelf sync is restored: shelf refresh now completes correctly for large libraries (client redirect handling works together with batched shelf refresh).
+
+- 章节上传 owner 正确释放；单章 EPUB 发布补齐 `toc.ncx` 并在引用缺失时直接失败（fail-closed），不再产出损坏包。
+  Offline upload releases its owner correctly; single-chapter EPUB publishing now includes `toc.ncx` and fails closed on missing references instead of producing a broken package.
+
+- Cookie 满 32 键上限时仍可更新已有键；网关类 API 增加有界限额；QR 节流令牌接受小数；凭据模式检查容忍 K4 统计口径差异。
+  Updating an existing key still works at the 32-cookie cap; gateway APIs get bounded limits; QR pacing tokens accept decimals; credential mode checks tolerate K4 stat quirks.
+
+- 请求节流改用延迟重排，不再把正常等待计入失败；服务端退避阶梯行为不变。
+  Request pacing now defers rescheduling instead of counting normal waits as failures; the server backoff ladder is unchanged.
+
+### Changed / 变更
+
+- 移除休眠的 k4tls 传输后端（含 `libk4tls.so` 出包注入）：LuaSec 是唯一传输后端，出包管线相应精简，包体不再包含 Rust TLS 资产。
+  The dormant k4tls transport backend (and its `libk4tls.so` package injection) is removed: LuaSec is the sole transport backend, and the release pipeline no longer fetches or ships Rust TLS assets.
+
+- 二维码登录页移除风险告知文案（界面更简洁，安全行为不变）。
+  The QR login page no longer shows the risk notice (cleaner UI, security behaviour unchanged).
+
+- 发布工作流加固：验证与出包两个 job 固定构建同一 SHA，出包资产仅在完整测试门禁通过后发布。
+  Release workflow hardening: the verify and build jobs now pin to one SHA, and assets are published only after the full test gates pass on that exact commit.
+
 ## [v9.15] - 2026-12-05
 
 ### Added / 新增

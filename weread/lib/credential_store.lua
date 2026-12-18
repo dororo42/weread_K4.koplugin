@@ -357,8 +357,22 @@ function CredentialStore:save(data)
             mode = mode:gsub("^0+", "")
         end
         if mode and mode ~= "600" then
-            os.remove(tmp)
-            return nil, "credential file mode is not 0600"
+            -- K4's /mnt/us is FAT-like: chmod 600 succeeds but stat still
+            -- reports 755/777. There is no POSIX mode to enforce here, and
+            -- rejecting the write would silently lose every credential
+            -- update. Accept ONLY these known FAT mask shapes after a
+            -- successful chmod; a genuine wrong mode still fails closed.
+            if mode == "755" or mode == "777" then
+                if not CredentialStore._warned_fat_mode then
+                    CredentialStore._warned_fat_mode = true
+                    log_warn("credential_store: filesystem does not preserve "
+                        .. "POSIX mode (chmod 600 succeeded, stat=" .. mode
+                        .. "); credential file is not 0600 on this filesystem")
+                end
+            else
+                os.remove(tmp)
+                return nil, "credential file mode is not 0600"
+            end
         end
     end
     -- F-11 lesson: os.rename signals failure by RETURNING nil — check it.

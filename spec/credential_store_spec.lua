@@ -243,3 +243,26 @@ describe("CredentialStore release-gate failure paths (BUG-05/07)", function()
         assert.equals("first", loaded.api_key)
     end)
 end)
+
+describe("CredentialStore FAT mode fallback (2026-12-18)", function()
+    before_each(reset)
+
+    it("saves when chmod reports success but the filesystem keeps mode 755", function()
+        local store = assert(CredentialStore.new(TEST_PATH))
+        local saved_execute, saved_popen = os.execute, io.popen
+        rawset(os, "execute", function() return true end)
+        rawset(io, "popen", function()
+            return setmetatable({}, {
+                __index = function(_self, key)
+                    if key == "read" then return function() return "755\n" end end
+                    return function() end
+                end,
+            })
+        end)
+        local ok, err = store:save({ api_key = "fat-mode" })
+        rawset(os, "execute", saved_execute)
+        rawset(io, "popen", saved_popen)
+        assert.is_true(ok, tostring(err))
+        assert.equals("fat-mode", store:load().api_key)
+    end)
+end)
