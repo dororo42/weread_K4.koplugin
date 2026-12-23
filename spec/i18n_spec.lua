@@ -55,3 +55,21 @@ describe("I18n.language fallback chain (B7)", function()
         assert.equals("en", I18n.language())
     end)
 end)
+
+describe("Settings menu Chinese translations (2026-12-23)", function()
+    it("translates safe mode and request pacing menu entries", function()
+        local saved = I18n.language
+        I18n.language = function() return "zh_CN" end
+        local keys = {
+            "Safe mode", "Request pacing", "Book images",
+            "WeRead · Reading time report status",
+            "Wi-Fi status icon in status bar",
+        }
+        for _, key in ipairs(keys) do
+            local tr = I18n.tr(key)
+            assert.is_true(tr ~= key, "missing Chinese translation: " .. key)
+            assert.is_true(tr:find("[\228-\233]", 1) ~= nil, "not Chinese: " .. key)
+        end
+        I18n.language = saved
+    end)
+end)

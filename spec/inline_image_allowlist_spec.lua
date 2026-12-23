@@ -189,3 +189,23 @@ describe("Content.download_remote_images cache descriptor (BUG-12)", function()
         assert.is_not_nil(second_out:find('src="../images/shared.png"', 1, true))
     end)
 end)
+
+describe("WeRead image CDN redirect hosts (2026-12-23)", function()
+    teardown(__CLEAR)
+
+    it("accepts wrco-* .gfp.tencent-cloud.com redirect targets", function()
+        assert.equals(true, Content.is_trusted_image_url(
+            "https://wrco-40036.sh.gfp.tencent-cloud.com/CB_3300177520/Figure-0002-0001.jpg?sign=abc"))
+        assert.equals(true, Content.is_trusted_image_url(
+            "https://wrco-40036.sh.gfp.tencent-cloud.com/CB_1/x.png"))
+    end)
+
+    it("still rejects generic tencent-cloud.com and lookalikes", function()
+        assert.equals(false, Content.is_trusted_image_url(
+            "https://evil.gfp.tencent-cloud.com/a.png"))
+        assert.equals(false, Content.is_trusted_image_url(
+            "https://wrco-40036.sh.gfp.tencent-cloud.com.evil.com/a.png"))
+        assert.equals(false, Content.is_trusted_image_url(
+            "https://tencent-cloud.com/a.png"))
+    end)
+end)

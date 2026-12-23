@@ -1414,6 +1414,15 @@ local TRUSTED_IMAGE_HOST_SUFFIXES = {
     "mmbiz.qlogo.cn",
 }
 
+-- 2026-12-23: res.weread.qq.com inline images 302-redirect to signed URLs on
+-- WeRead's image CDN, `wrco-<digits>.<region>.gfp.tencent-cloud.com`. The
+-- per-hop url_validator in Client:get_binary rejects that hop unless this CDN
+-- shape is allowed; otherwise every whole-book image download fails silently
+-- and the EPUB keeps remote https:// res.weread.qq.com src attributes.
+-- Match ONLY the `wrco-<digits>.*.gfp.tencent-cloud.com` shape — never a
+-- generic tencent-cloud.com suffix or a lookalike host.
+local WEREAD_CDN_HOST = "^wrco%-" .. "%d+" .. "%.[%w%-]+%.gfp%.tencent%-cloud%.com$"
+
 local function is_trusted_image_url(src)
     local url = tostring(src or "")
     if url:match("^//") then
@@ -1424,6 +1433,9 @@ local function is_trusted_image_url(src)
         return false
     end
     host = host:lower():gsub(":%d+$", "")
+    if host:match(WEREAD_CDN_HOST) then
+        return true
+    end
     for _i, suffix in ipairs(TRUSTED_IMAGE_HOST_SUFFIXES) do
         if host == suffix or host:sub(-(#suffix + 1)) == "." .. suffix then
             return true
