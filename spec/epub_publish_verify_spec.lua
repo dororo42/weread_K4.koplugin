@@ -257,3 +257,122 @@ describe("OPF reference names accept streamed boolean set (2026-12-18)", functio
         assert.is_not_nil(err:find("empty entry", 1, true))
     end)
 end)
+
+-- 2026-12-26 K4 《红的自传》: the remote-image cache reuses one href/file
+-- when the same image URL appears in many chapters (30 chapters shared 3
+-- images). save_book_epub_streamed concatenated every chapter's asset list
+-- without deduplicating, so 31 duplicate addFileFromMemory names collapsed
+-- in the archive and the pre-publish gate rejected the EPUB as truncated.
+describe("Content.save_book_epub_streamed cross-chapter asset deduplication", function()
+    local saved_archiver, saved_verify, saved_read_required, saved_resolved_dir
+    local saved_dir, tmpdir
+
+    setup(function()
+        saved_archiver = package.loaded["ffi/archiver"]
+        saved_verify = Content.verify_epub_package
+        saved_read_required = Content.read_required_file
+        saved_resolved_dir = package.loaded["weread.lib.book_store"].resolved_dir
+        saved_dir = rawget(_G, "__EPUB_CHAPTER_TEST_DIR")
+        tmpdir = os.tmpname()
+        os.remove(tmpdir)
+        assert(os.execute("mkdir -p " .. tmpdir))
+        rawset(_G, "__EPUB_CHAPTER_TEST_DIR", tmpdir)
+        package.loaded["weread.lib.book_store"].resolved_dir = function()
+            return tmpdir .. "/B1"
+        end
+        Content.read_required_file = function(path)
+            local f = assert(io.open(path, "rb"))
+            local data = f:read("*a")
+            f:close()
+            return data
+        end
+    end)
+
+    teardown(function()
+        package.loaded["ffi/archiver"] = saved_archiver
+        Content.verify_epub_package = saved_verify
+        Content.read_required_file = saved_read_required
+        package.loaded["weread.lib.book_store"].resolved_dir = saved_resolved_dir
+        if saved_dir == nil then
+            rawset(_G, "__EPUB_CHAPTER_TEST_DIR", nil)
+        else
+            rawset(_G, "__EPUB_CHAPTER_TEST_DIR", saved_dir)
+        end
+        if tmpdir then os.execute("rm -rf " .. tmpdir) end
+    end)
+
+    it("adds each shared image once and matches the expected entry count", function()
+        local added = {}
+        local opf_data
+        local expected_min
+        package.loaded["ffi/archiver"] = {
+            Writer = {
+                new = function()
+                    return {
+                        open = function(self, path)
+                            local f = assert(io.open(path, "wb"))
+                            f:close()
+                            return true
+                        end,
+                        setZipCompression = function() end,
+                        addFileFromMemory = function(_self, name, data)
+                            added[#added + 1] = name
+                            if name == "OEBPS/content.opf" then opf_data = data end
+                        end,
+                        close = function() end,
+                    }
+                end,
+            },
+        }
+        Content.verify_epub_package = function(_path, min_entries)
+            expected_min = min_entries
+            return true, min_entries
+        end
+
+        local spool = tmpdir .. "/B1/.dl"
+        assert(os.execute("mkdir -p " .. spool .. "/chapters"))
+        assert(os.execute("mkdir -p " .. spool .. "/assets/1/inline"))
+        assert(os.execute("mkdir -p " .. spool .. "/assets/3/inline"))
+        local function write(path, data)
+            local f = assert(io.open(path, "wb"))
+            f:write(data)
+            f:close()
+        end
+        write(spool .. "/assets/1/inline/1.png", "PNG1")
+        write(spool .. "/assets/3/inline/1.png", "PNG2")
+        local body_paths = {}
+        for i = 1, 3 do
+            local uid = tostring(i + 1)
+            body_paths[uid] = spool .. "/chapters/" .. uid .. ".xhtml"
+            write(body_paths[uid], "<p>chapter " .. uid .. "</p>")
+        end
+        local shared = { href = "images/shared.png", media_type = "image/png",
+            file = "assets/1/inline/1.png" }
+        local other = { href = "images/other.png", media_type = "image/png",
+            file = "assets/3/inline/1.png" }
+        local assets_by_uid = {
+            ["2"] = { shared },
+            ["3"] = { shared },
+            ["4"] = { shared, other },
+        }
+        local chapters = {
+            { chapterUid = 2 }, { chapterUid = 3 }, { chapterUid = 4 },
+        }
+        local settings = { get = function() return nil end }
+        local book = { book_id = "B1", title = "Dedup" }
+        local path = Content.save_book_epub_streamed(settings, book, chapters,
+            body_paths, assets_by_uid, "full", "body{}", nil)
+        assert.is_string(path)
+
+        local unique = {}
+        for _, name in ipairs(added) do
+            assert.is_nil(unique[name], "duplicate ZIP entry: " .. name)
+            unique[name] = true
+        end
+        assert.equals(#added, expected_min)
+        assert.is_true(unique["OEBPS/images/shared.png"] == true)
+        assert.is_true(unique["OEBPS/images/other.png"] == true)
+        local _, href_count = opf_data:gsub('href="images/shared%.png"', "")
+        assert.equals(1, href_count)
+    end)
+end)

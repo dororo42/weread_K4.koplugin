@@ -1224,12 +1224,21 @@ function Content.save_book_epub_streamed(settings, book, chapters, body_paths, a
 </html>]]
         cover_meta = '\n<meta name="cover" content="cover-image"/>'
     end
-    -- Collect asset metadata across chapters (no data loaded yet).
+    -- Collect asset metadata across chapters (no data loaded yet). The
+    -- remote-image cache deliberately reuses one href/file for a URL seen in
+    -- many chapters; deduplicate by href before building the OPF manifest
+    -- and ZIP, otherwise duplicate addFileFromMemory names collapse in the
+    -- archive and make n_added disagree with the real entry count.
     local asset_list = {}
+    local seen_asset_hrefs = {}
     for chapter_index, chapter in ipairs(chapters or {}) do
         local uid = tostring(chapter.chapterUid or chapter_index)
         for _i, asset in ipairs((assets_by_uid and assets_by_uid[uid]) or {}) do
-            table.insert(asset_list, asset)
+            local href = asset and asset.href
+            if type(href) == "string" and href ~= "" and not seen_asset_hrefs[href] then
+                seen_asset_hrefs[href] = true
+                table.insert(asset_list, asset)
+            end
         end
     end
     for asset_index, asset in ipairs(asset_list) do
