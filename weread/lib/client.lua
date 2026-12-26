@@ -796,10 +796,17 @@ end
 
 -- 2026-11-10 device fix (K5): the renewal endpoint answers succ=1 even for a
 -- server-side dead session (-2012 "登录超时"), handing back a stub-length
--- wr_skey (observed: 8 chars) that every later request rejects — the UI
--- announced "cookie renewed" while the session stayed dead. A usable session
--- key is far longer; anything shorter is "expired", not "replaced".
-local RENEWAL_MIN_SKEY_LENGTH = 16
+-- wr_skey that every later request rejects — the UI announced "cookie renewed"
+-- while the session stayed dead. A usable key is at least 8 characters,
+-- matching Cookie.has_login_cookie (#wr_skey >= 8).
+-- 2026-12-26 K4 correction: K4's legitimate server-issued wr_skey is ALSO
+-- 8 characters (observed in a Set-Cookie that /web/book/read immediately
+-- accepted). All 9 K4 "stub-length wr_skey (8 chars)" renewal rejections in
+-- the 12-day log self-recovered without QR login, so 16 was a false-positive
+-- threshold on K4. With 8, succ=1 + a server-issued key is "replaced" and
+-- clears the auth strike; a genuinely dead session is still caught by the
+-- subsequent -2012 report strikes.
+local RENEWAL_MIN_SKEY_LENGTH = 8
 
 -- Extract the wr_skey value from a Set-Cookie header value. LuaSocket
 -- collapses repeated Set-Cookie headers into an array table, so both shapes

@@ -425,7 +425,10 @@ end)
 -- server-side dead session (-2012), handing back a stub-length wr_skey that
 -- every later request rejects. Classification must NOT treat that as
 -- "replaced" — the UI said "cookie renewed" while the session stayed dead.
-describe("B2 renewal false-positive guard (2026-11-10; refined 2026-12-17)", function()
+-- 2026-12-26 K4 correction: K4's legitimate wr_skey is also 8 chars, so the
+-- usable-key floor is 8 (matching Cookie.has_login_cookie) and a live session
+-- is verified by subsequent -2012 report strikes instead of key length.
+describe("B2 renewal false-positive guard (2026-11-10; refined 2026-12-17/26)", function()
     it("treats succ=1 with NO set-cookie as stale (transient K4 shape)", function()
         local client = new_client(function(c)
             c.post_json = function()
@@ -438,17 +441,19 @@ describe("B2 renewal false-positive guard (2026-11-10; refined 2026-12-17)", fun
         assert.is_true(tostring(err):find("no Set-Cookie header", 1, true) ~= nil)
     end)
 
-    it("treats succ=1 with a stub-length wr_skey as expired (device-observed 8-char key)", function()
+    it("treats succ=1 with an 8-char wr_skey as replaced (K4 legitimate key)", function()
+        local persisted = nil
         local client = new_client(function(c)
             c.post_json = function()
                 return { succ = true }, 200,
                     { ["set-cookie"] = "wr_skey=TFib6OyL; Path=/; Domain=.weread.qq.com" }
             end
+            c.settings.update_auth = function(_s, updates) persisted = updates end
         end)
-        local ok, err = pcall(function() client:renew_cookie() end)
-        assert.is_false(ok)
-        assert.equals("expired", tostring(err):match("Cookie renewal rejected %((%a+)%)"))
-        assert.is_true(tostring(err):find("stub-length wr_skey (8 chars)", 1, true) ~= nil)
+        local result, code = client:renew_cookie()
+        assert.equals(200, code)
+        assert.equals("replaced", result._renewal_outcome.status)
+        assert.equals("TFib6OyL", persisted.cookies and persisted.cookies.wr_skey)
     end)
 
     it("still classifies succ=1 with a full-length wr_skey as replaced", function()
@@ -500,7 +505,21 @@ describe("K4 transient renewal response (2026-12-17)", function()
         assert.is_not_nil(tostring(err):find("no Set%-Cookie header", 1))
     end)
 
-    it("still treats a stub-length wr_skey as expired", function()
+    it("accepts a K4 8-char wr_skey as replaced so no expiry strike is counted", function()
+        local stored = nil
+        local client = new_client(function(c)
+            c.post_json = function()
+                return { succ = true, synckey = 1 }, 200,
+                    { ["set-cookie"] = "wr_skey=AbCdEfGh; Path=/" }
+            end
+            c.settings.update_auth = function(_s, updates) stored = updates end
+        end)
+        local result = client:renew_cookie()
+        assert.equals("replaced", result._renewal_outcome.status)
+        assert.equals("AbCdEfGh", stored and stored.cookies and stored.cookies.wr_skey)
+    end)
+
+    it("still treats a wr_skey shorter than 8 chars as expired", function()
         local client = new_client(function(c)
             c.post_json = function()
                 return { succ = true, synckey = 1 }, 200,

@@ -1017,8 +1017,10 @@ function Content.spool_asset_relative_path(spool, file)
         end
         rel = rel:sub(#prefix + 1)
     end
-    if rel:sub(1, 1) == "/" or rel:find("^%.[%/]") or rel:find("/%.%./")
-        or rel:find("/%.%.$") or rel:find("%.%.") then
+    -- Reject ".." only as a path segment: a benign filename such as
+    -- "1..jpg" (produced by older spool releases) is not a traversal.
+    if rel:sub(1, 1) == "/" or rel == ".." or rel:find("^%.[%/]")
+        or rel:find("/%.%./") or rel:find("/%.%.$") then
         return nil, "unsafe asset path"
     end
     if rel:sub(1, 7) ~= "assets/" then
@@ -1445,14 +1447,16 @@ local function is_trusted_image_url(src)
 end
 Content.is_trusted_image_url = is_trusted_image_url
 
-function Content.download_remote_images(client, settings, book, xhtml, used_names, progress, opts)
+function Content.download_remote_images(client, settings, book, xhtml, used_names, progress, opts, chapter_uid)
     local assets = {}
     local total_bytes = 0
-    -- D-02: per-item disk write setup
+    -- D-02: per-item disk write setup. Keep inline spool assets under a
+    -- per-chapter "inline/" subdir so neither TAR assets nor other chapters'
+    -- inline images can overwrite the same numbered file.
     local spool_assets_dir
     if settings and book then
-        local safe_uid = basename_safe(book.current_chapter_uid or "inline")
-        spool_assets_dir = Content.spool_dir(settings, book) .. "/assets/" .. safe_uid
+        local safe_uid = basename_safe(chapter_uid or book.current_chapter_uid or "inline")
+        spool_assets_dir = Content.spool_dir(settings, book) .. "/assets/" .. safe_uid .. "/inline"
         PluginUtil.mkdirs(spool_assets_dir)
     end
     used_names = used_names or {}
@@ -1562,7 +1566,8 @@ function Content.download_remote_images(client, settings, book, xhtml, used_name
         end
         local asset_entry = { href = href, media_type = mt }
         if spool_assets_dir then
-            local fpath = spool_assets_dir .. "/" .. tostring(#assets + 1) .. "." .. ext
+            -- media_type_for() returns an extension WITH a leading dot.
+            local fpath = spool_assets_dir .. "/" .. tostring(#assets + 1) .. ext
             Content.write_file(fpath, data)
             asset_entry.file = fpath
             total_bytes = total_bytes + #data
@@ -1635,7 +1640,8 @@ function Content.download_chapter_assets(client, settings, book, chapter, used_n
                 media_type = media_type,
             }
             if spool_assets_dir then
-                local fname = tostring(#assets + 1) .. "." .. ext
+                -- ext already starts with "." from media_type_for().
+                local fname = tostring(#assets + 1) .. ext
                 local fpath = spool_assets_dir .. "/" .. fname
                 Content.write_file(fpath, entry.data)
                 asset_entry.file = "assets/" .. basename_safe(chapter.chapterUid or "tar") .. "/" .. fname
@@ -1986,7 +1992,8 @@ function Content.finalize_single_chapter_content(client, settings, book, chapter
         end
         xhtml = Content.rewrite_image_sources(xhtml, src_map)
         local inline_xhtml, inline_assets = Content.download_remote_images(
-            client, settings, book, xhtml, state.used_asset_names, nil, opts)
+            client, settings, book, xhtml, state.used_asset_names, nil, opts,
+            chapter and chapter.chapterUid)
         xhtml = inline_xhtml
         for _, asset in ipairs(inline_assets) do
             table.insert(chapter_assets, asset)

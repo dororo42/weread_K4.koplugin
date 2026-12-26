@@ -26,27 +26,40 @@ local function preload_stub(name, factory)
     package.loaded[name] = factory()
 end
 
-preload_stub("bit", function() return {} end)
-preload_stub("weread.lib.crypto", function() return {} end)
-preload_stub("weread.lib.reader_state", function() return {} end)
-preload_stub("weread.lib.protocol", function() return {} end)
--- download_remote_images never writes files (spooling is the caller's job),
--- so a no-op lfs stub is enough.
-preload_stub("libs/libkoreader-lfs", function()
-    return { attributes = function() return nil end, mkdir = function() return true end }
-end)
-preload_stub("weread.lib.i18n", function()
-    return { tr = function(text) return text end }
-end)
-preload_stub("ffi/util", function()
-    return { template = function(text) return text end }
-end)
-preload_stub("weread.lib.logger", function()
-    return {
-        info = function() end, warn = function() end, err = function() end,
-        scoped = function() return { info = function() end, warn = function() end, err = function() end } end,
-    }
-end)
+local function __INSTALL_STUBS()
+    preload_stub("bit", function() return {} end)
+    preload_stub("weread.lib.crypto", function() return {} end)
+    preload_stub("weread.lib.reader_state", function() return {} end)
+    preload_stub("weread.lib.protocol", function()
+        return {
+            reader_url = function(book_id, chapter_uid)
+                return "https://weread.qq.com/web/reader/" .. tostring(book_id)
+                    .. "/" .. tostring(chapter_uid)
+            end,
+        }
+    end)
+    preload_stub("weread.lib.book_store", function() return {} end)
+    -- download_remote_images normally keeps assets in memory (spooling is
+    -- the caller's job), so a no-op lfs stub is enough for those tests.
+    preload_stub("libs/libkoreader-lfs", function()
+        return { attributes = function() return nil end, mkdir = function() return true end }
+    end)
+    preload_stub("weread.lib.i18n", function()
+        return { tr = function(text) return text end }
+    end)
+    preload_stub("ffi/util", function()
+        return { template = function(text) return text end }
+    end)
+    preload_stub("weread.lib.logger", function()
+        return {
+            info = function() end, warn = function() end, err = function() end,
+            scoped = function() return { info = function() end, warn = function() end, err = function() end } end,
+        }
+    end)
+    package.loaded["weread.lib.plugin_util"] = nil
+    package.loaded["weread.lib.content"] = nil
+end
+__INSTALL_STUBS()
 
 local function __CLEAR()
     for name, saved in pairs(__PREEXISTING) do
@@ -63,8 +76,6 @@ local function __CLEAR()
     end
 end
 
-package.loaded["weread.lib.plugin_util"] = nil
-package.loaded["weread.lib.content"] = nil
 local Content = require("weread.lib.content")
 
 -- Fake PNG payload: magic bytes so media_type_for detects image/png. Use
@@ -207,5 +218,110 @@ describe("WeRead image CDN redirect hosts (2026-12-23)", function()
             "https://wrco-40036.sh.gfp.tencent-cloud.com.evil.com/a.png"))
         assert.equals(false, Content.is_trusted_image_url(
             "https://tencent-cloud.com/a.png"))
+    end)
+end)
+
+-- 2026-12-26 K4 whole-book download failure: media_type_for() returns an
+-- extension with a leading dot (".jpg"), so download_remote_images wrote
+-- "1..jpg" and download_chapter_assets wrote "1..png". The BUG-02 spool path
+-- guard rejected any ".." substring as "unsafe asset path", aborting the
+-- chapter at spool_chapter(). Fix both filename builders, make the guard
+-- reject ".." only as a path segment, and isolate inline spool assets per
+-- chapter so two chapters never overwrite the same numbered file.
+describe("Spool asset extension and path guard compatibility (2026-12-26)", function()
+    local saved_lfs, saved_md5, saved_resolved_dir, tmpdir
+
+    setup(function()
+        -- Previous describe teardowns clear every stub entry.
+        __INSTALL_STUBS()
+        saved_lfs = package.loaded["libs/libkoreader-lfs"]
+        saved_md5 = package.loaded["weread.lib.crypto"].md5_hex
+        saved_resolved_dir = package.loaded["weread.lib.book_store"].resolved_dir
+        package.loaded["libs/libkoreader-lfs"] = require("lfs")
+        package.loaded["weread.lib.crypto"].md5_hex = function() return "0000" end
+        tmpdir = os.tmpname()
+        os.remove(tmpdir)
+        assert(os.execute("mkdir -p " .. tmpdir))
+        package.loaded["weread.lib.book_store"].resolved_dir = function()
+            return tmpdir .. "/B1"
+        end
+        Content = require("weread.lib.content")
+    end)
+
+    teardown(function()
+        package.loaded["libs/libkoreader-lfs"] = saved_lfs
+        if package.loaded["weread.lib.crypto"] then
+            package.loaded["weread.lib.crypto"].md5_hex = saved_md5
+        end
+        if package.loaded["weread.lib.book_store"] then
+            package.loaded["weread.lib.book_store"].resolved_dir = saved_resolved_dir
+        end
+        if tmpdir then
+            os.execute("rm -rf " .. tmpdir)
+        end
+        __CLEAR()
+    end)
+
+    local function make_settings()
+        return { get = function(_self, key, default) return default end }
+    end
+
+    local function make_book()
+        return { book_id = "B1", cache_dir = tmpdir .. "/B1" }
+    end
+
+    it("rejects '..' path segments but accepts benign '..' inside a filename", function()
+        local spool = "/cache/weread/B1/.dl"
+        assert.equals("assets/42/1..jpg",
+            Content.spool_asset_relative_path(spool, spool .. "/assets/42/1..jpg"))
+        assert.is_nil(Content.spool_asset_relative_path(spool, spool .. "/assets/42/../evil.jpg"))
+        assert.is_nil(Content.spool_asset_relative_path(spool, spool .. "/assets/.."))
+        assert.is_nil(Content.spool_asset_relative_path(spool, "../assets/42/1.jpg"))
+    end)
+
+    it("spools inline JPEG assets without double dots and isolates chapters", function()
+        local JPEG = "\255\216\255" .. string.rep("y", 64)
+        local client = { get_binary = function() return JPEG end }
+        local settings, book, used = make_settings(), make_book(), {}
+        local first_xhtml = '<p><img src="https://res.weread.qq.com/wrepub/a.jpg"/></p>'
+        local _, first_assets = Content.download_remote_images(
+            client, settings, book, first_xhtml, used, nil, nil, "7")
+        assert.equals(1, #first_assets)
+        assert.equals("assets/7/inline/1.jpg",
+            first_assets[1].file:match("assets/7/inline/[^/]+$"))
+        assert.is_nil(first_assets[1].file:find("%.%.)", 1, true))
+        local _, first_meta = Content.spool_chapter(settings, book, "7", "<p>x</p>", first_assets)
+        assert.equals(1, #first_meta)
+        assert.equals("assets/7/inline/1.jpg", first_meta[1].file)
+
+        local second_xhtml = '<p><img src="https://res.weread.qq.com/wrepub/b.jpg"/></p>'
+        local _, second_assets = Content.download_remote_images(
+            client, settings, book, second_xhtml, used, nil, nil, "8")
+        local _, second_meta = Content.spool_chapter(settings, book, "8", "<p>y</p>", second_assets)
+        assert.equals(1, #second_meta)
+        assert.equals("assets/8/inline/1.jpg", second_meta[1].file)
+        local spool = Content.spool_dir(settings, book)
+        assert.equals(JPEG, Content.read_file(spool .. "/" .. first_meta[1].file))
+        assert.equals(JPEG, Content.read_file(spool .. "/" .. second_meta[1].file))
+    end)
+
+    it("spools TAR image assets without double dots", function()
+        local PNG_DATA = PNG
+        local name = "fig1.png"
+        local header = name .. string.rep("\0", 100 - #name)
+            .. string.rep("\0", 24)
+            .. string.format("%011o\0", #PNG_DATA)
+            .. string.rep("\0", 20) .. "0"
+            .. string.rep("\0", 512 - 157)
+        local padded = PNG_DATA .. string.rep("\0", math.ceil(#PNG_DATA / 512) * 512 - #PNG_DATA)
+        local tar = header .. padded .. string.rep("\0", 1024)
+        local client = { get_binary = function() return tar end }
+        local settings, book = make_settings(), make_book()
+        local chapter = { chapterUid = 9, tar = "https://weread.qq.com/tar/9" }
+        local assets = Content.download_chapter_assets(client, settings, book, chapter, {})
+        assert.equals(1, #assets)
+        assert.equals("assets/9/1.png", assets[1].file)
+        local _, meta = Content.spool_chapter(settings, book, "9", "<p>z</p>", assets)
+        assert.equals("assets/9/1.png", meta[1].file)
     end)
 end)
