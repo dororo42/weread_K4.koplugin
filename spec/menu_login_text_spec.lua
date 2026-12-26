@@ -278,3 +278,35 @@ describe("account status dialog session line (2026-11-12)", function()
     end)
 end)
 
+describe("settings menu layout (2026-12-26)", function()
+    local function find_item(items, text)
+        for index, item in ipairs(items) do
+            if item.text == text then return item, index end
+        end
+        return nil
+    end
+
+    it("nests Safe mode under Download settings instead of the top level", function()
+        local items = Menu.getSettingsMenuItems(build_instance())
+        assert.is_nil(find_item(items, "Safe mode"))
+        local download = find_item(items, "Download settings")
+        assert.is_not_nil(download)
+        local sub = download.sub_item_table_func()
+        assert.equals("Safe mode", sub[1].text)
+        assert.is_function(sub[1].checked_func)
+        assert.is_function(sub[1].callback)
+    end)
+
+    it("places Request pacing with help_text directly below Wi-Fi status icon", function()
+        local items = Menu.getSettingsMenuItems(build_instance())
+        local wifi, wifi_index = find_item(items, "Wi-Fi status icon")
+        assert.is_not_nil(wifi)
+        assert.equals(wifi_index + 1, #items)
+        assert.equals("Request pacing", items[#items].text)
+        assert.is_string(items[#items].help_text)
+        assert.is_true(#items[#items].help_text > 20)
+        assert.is_function(items[#items].checked_func)
+        assert.is_function(items[#items].callback)
+    end)
+end)
+

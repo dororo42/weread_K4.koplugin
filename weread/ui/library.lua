@@ -1191,7 +1191,7 @@ function M:confirmAndDownloadChapters(book, chapters, suffix, options)
     if suffix == "full"
         and (self.settings:get("safe_mode") or {}).enabled == true then
         self:showTransientInfo(_(
-            "Safe mode is on: whole-book download is disabled. Download chapters individually, or turn it off under Settings → Safe mode."), 5)
+            "Safe mode is on: whole-book download is disabled. Download chapters individually, or turn it off under Settings → Download settings → Safe mode."), 5)
         return
     end
     local text = options.confirmation_text

@@ -5,11 +5,12 @@ local zh = {
     ["Request pacing"] = "请求节流",
     ["Footnote position"] = "脚注位置",
     ["WeRead · Reading time report status"] = "微信读书 · 阅读时长上报状态",
-    ["Wi-Fi status icon in status bar"] = "状态栏 Wi-Fi 状态图标",
+    ["Wi-Fi status icon"] = "WIFI状态图标",
     ["Safe mode enabled: whole-book download and automatic chapter prefetch are now disabled. Single-chapter downloads still work."] = "安全模式已开启：整本下载与自动章节预下载已停用，单章下载仍可使用。",
     ["Safe mode disabled: whole-book download and chapter prefetch follow their own settings again. Bulk chapter requests may be rate-limited by the server."] = "安全模式已关闭：整本下载与章节预下载恢复各自设置。批量章节请求可能触发服务端限流。",
-    ["Safe mode is on: automatic chapter prefetch stays disabled. Turn it off under Settings → Safe mode first."] = "安全模式已开启：自动章节预下载保持停用，请先在「设置 → 安全模式」中关闭。",
-    ["Safe mode is on: whole-book download is disabled. Download chapters individually, or turn it off under Settings → Safe mode."] = "安全模式已开启：整本下载已停用，可按单章下载，或在「设置 → 安全模式」中关闭。",
+    ["Safe mode is on: automatic chapter prefetch stays disabled. Turn it off under Settings → Download settings → Safe mode first."] = "安全模式已开启：自动章节预下载保持停用，请先在「设置 → 下载设置 → 安全模式」中关闭。",
+    ["Safe mode is on: whole-book download is disabled. Download chapters individually, or turn it off under Settings → Download settings → Safe mode."] = "安全模式已开启：整本下载已停用，可按单章下载，或在「设置 → 下载设置 → 安全模式」中关闭。",
+    ["Keeps a short gap between requests of the same kind; when the server pushes back (429/499), pauses that scope for 15-300s before resuming. Disabling it sends requests immediately and may trigger server rate limits."] = "同类请求之间保持短间隔；服务端限流（429/499）时对应作用域冷却 15–300 秒再继续。关闭后请求立即发出，可能触发服务端限流。",
     ["Request pacing enabled: requests of the same kind keep a small gap, and a scope the server pushes back on cools down before requests resume."] = "请求节流已开启：同类请求之间保持小间隔，服务端推回的作用域会先冷却再继续。",
     ["Request pacing disabled: requests are dispatched without spacing or cooldowns."] = "请求节流已关闭：请求不再间隔或冷却，直接发出。",
     ["Blocked by server"] = "服务端已拒绝",
@@ -51,8 +52,7 @@ local zh = {
     ["Download target chapter"] = "下载目标章节",
     ["Download settings"] = "下载设置",
     -- K4 fork v5.7: built-in footer wifi status icon toggle (Option B glue).
-    -- K4 v6.0 (user preference): menu label shortened to "wifi状态"; the
-    -- English key stays descriptive and the help_text keeps its own string.
+    -- 2026-12-26 (user request): menu label shortened to "WIFI状态图标".
     ["Network status icon in status bar"] = "wifi状态",
     ["Show a small Wi-Fi status icon in the reading status bar. In the default single-item bar the icon takes the one footer slot (progress bar unaffected); page numbers come back when it is disabled."] = "在阅读页底部状态栏显示 Wi-Fi 连接/断开小图标。默认单显模式下图标占用状态栏唯一显示位（进度条不受影响），关闭后自动恢复页码；如需页码与图标同时显示，可在 KOReader 状态栏设置中自行开启「全部同时显示」。",
     ["Status bar setting saved. It takes effect the next time a book is opened."] = "状态栏设置已保存，下次打开书籍时生效。",

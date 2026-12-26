@@ -53,7 +53,7 @@ local defaults = {
     },
     safe_mode = {
         -- Default-on: whole-book downloads and automatic chapter prefetch
-        -- stay off until explicitly re-enabled under Settings → Safe mode.
+        -- stay off until explicitly re-enabled under Settings → Download settings → Safe mode.
         -- get() serves this default for configs saved before the key existed.
         enabled = true,
     },

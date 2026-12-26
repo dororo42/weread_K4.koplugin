@@ -63,13 +63,16 @@ describe("Settings menu Chinese translations (2026-12-23)", function()
         local keys = {
             "Safe mode", "Request pacing", "Book images",
             "WeRead · Reading time report status",
-            "Wi-Fi status icon in status bar",
+            "Wi-Fi status icon",
+            "Keeps a short gap between requests of the same kind; when the server pushes back (429/499), pauses that scope for 15-300s before resuming. Disabling it sends requests immediately and may trigger server rate limits.",
+            "Safe mode is on: whole-book download is disabled. Download chapters individually, or turn it off under Settings → Download settings → Safe mode.",
         }
         for _, key in ipairs(keys) do
             local tr = I18n.tr(key)
             assert.is_true(tr ~= key, "missing Chinese translation: " .. key)
             assert.is_true(tr:find("[\228-\233]", 1) ~= nil, "not Chinese: " .. key)
         end
+        assert.equals("WIFI状态图标", I18n.tr("Wi-Fi status icon"))
         I18n.language = saved
     end)
 end)

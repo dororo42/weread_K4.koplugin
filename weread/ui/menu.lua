@@ -280,64 +280,6 @@ end
 function M:getSettingsMenuItems()
     local items = {
         {
-            text = _("Safe mode"),
-            keep_menu_open = true,
-            check_callback_updates_menu = true,
-            checked_func = function()
-                return (self.settings:get("safe_mode") or {}).enabled == true
-            end,
-            callback = self:safeCallback(_("Safe mode"), function(touchmenu_instance)
-                local safe_mode = self.settings:get("safe_mode") or {}
-                if safe_mode.enabled == true then
-                    safe_mode.enabled = false
-                else
-                    safe_mode.enabled = true
-                end
-                self.settings:set("safe_mode", safe_mode)
-                self.settings:flush()
-                if touchmenu_instance then
-                    touchmenu_instance:updateItems()
-                end
-                if safe_mode.enabled then
-                    self.downloader:cancelPrefetch("safe_mode")
-                    self:showTransientInfo(_(
-                        "Safe mode enabled: whole-book download and automatic chapter prefetch are now disabled. Single-chapter downloads still work."), 4)
-                else
-                    self:showTransientInfo(_(
-                        "Safe mode disabled: whole-book download and chapter prefetch follow their own settings again. Bulk chapter requests may be rate-limited by the server."), 4)
-                end
-            end),
-        },
-        {
-            text = _("Request pacing"),
-            keep_menu_open = true,
-            check_callback_updates_menu = true,
-            checked_func = function()
-                return (self.settings:get("pacing") or {}).enabled ~= false
-            end,
-            callback = self:safeCallback(_("Request pacing"), function(touchmenu_instance)
-                local pacing = self.settings:get("pacing") or {}
-                if pacing.enabled == false then
-                    pacing.enabled = true
-                else
-                    pacing.enabled = false
-                end
-                self.settings:set("pacing", pacing)
-                self.settings:flush()
-                Pacing.set_enabled(pacing.enabled == true)
-                if touchmenu_instance then
-                    touchmenu_instance:updateItems()
-                end
-                if pacing.enabled then
-                    self:showTransientInfo(_(
-                        "Request pacing enabled: requests of the same kind keep a small gap, and a scope the server pushes back on cools down before requests resume."), 4)
-                else
-                    self:showTransientInfo(_(
-                        "Request pacing disabled: requests are dispatched without spacing or cooldowns."), 4)
-                end
-            end),
-        },
-        {
             text = _("Cache management"),
             sub_item_table_func = function()
                 return {
@@ -413,6 +355,31 @@ function M:getSettingsMenuItems()
             text = _("Download settings"),
             sub_item_table_func = function()
                 return {
+                    {
+                        text = _("Safe mode"),
+                        keep_menu_open = true,
+                        check_callback_updates_menu = true,
+                        checked_func = function()
+                            return (self.settings:get("safe_mode") or {}).enabled == true
+                        end,
+                        callback = self:safeCallback(_("Safe mode"), function(touchmenu_instance)
+                            local safe_mode = self.settings:get("safe_mode") or {}
+                            safe_mode.enabled = safe_mode.enabled ~= true
+                            self.settings:set("safe_mode", safe_mode)
+                            self.settings:flush()
+                            if touchmenu_instance then
+                                touchmenu_instance:updateItems()
+                            end
+                            if safe_mode.enabled then
+                                self.downloader:cancelPrefetch("safe_mode")
+                                self:showTransientInfo(_(
+                                    "Safe mode enabled: whole-book download and automatic chapter prefetch are now disabled. Single-chapter downloads still work."), 4)
+                            else
+                                self:showTransientInfo(_(
+                                    "Safe mode disabled: whole-book download and chapter prefetch follow their own settings again. Bulk chapter requests may be rate-limited by the server."), 4)
+                            end
+                        end),
+                    },
                     {
                         text = _("Footnote display position"),
                         sub_item_table_func = function()
@@ -536,7 +503,7 @@ function M:getSettingsMenuItems()
                                             if cache.auto_prefetch_next_chapter ~= true
                                                 and (self.settings:get("safe_mode") or {}).enabled == true then
                                                 self:showTransientInfo(_(
-                                                    "Safe mode is on: automatic chapter prefetch stays disabled. Turn it off under Settings → Safe mode first."), 4)
+                                                    "Safe mode is on: automatic chapter prefetch stays disabled. Turn it off under Settings → Download settings → Safe mode first."), 4)
                                                 return
                                             end
                                             local function apply(enabled)
@@ -618,17 +585,46 @@ function M:getSettingsMenuItems()
     -- unified review v2): labelled "Wi-Fi status" — the icon shows the
     -- Wi-Fi radio/link state, not general internet reachability.
     table.insert(items, {
-        text = _("Wi-Fi status icon in status bar"),
+        text = _("Wi-Fi status icon"),
         help_text = _("Show a small Wi-Fi status icon in the reading status bar. In the default single-item bar the icon takes the one footer slot (progress bar unaffected); page numbers come back when it is disabled."),
         keep_menu_open = true,
         check_callback_updates_menu = true,
         checked_func = function()
             return FooterIndicator.read_enabled(self.ui)
         end,
-        callback = self:safeCallback(_("Wi-Fi status icon in status bar"),
+        callback = self:safeCallback(_("Wi-Fi status icon"),
             function(touchmenu_instance)
                 self:toggleFooterWifiIndicator(touchmenu_instance)
             end),
+    })
+
+    -- 2026-12-26 (user request): Request pacing sits directly below the
+    -- Wi-Fi status icon with a help_text explaining what it does.
+    table.insert(items, {
+        text = _("Request pacing"),
+        help_text = _("Keeps a short gap between requests of the same kind; when the server pushes back (429/499), pauses that scope for 15-300s before resuming. Disabling it sends requests immediately and may trigger server rate limits."),
+        keep_menu_open = true,
+        check_callback_updates_menu = true,
+        checked_func = function()
+            return (self.settings:get("pacing") or {}).enabled ~= false
+        end,
+        callback = self:safeCallback(_("Request pacing"), function(touchmenu_instance)
+            local pacing = self.settings:get("pacing") or {}
+            pacing.enabled = pacing.enabled == false
+            self.settings:set("pacing", pacing)
+            self.settings:flush()
+            Pacing.set_enabled(pacing.enabled == true)
+            if touchmenu_instance then
+                touchmenu_instance:updateItems()
+            end
+            if pacing.enabled then
+                self:showTransientInfo(_(
+                    "Request pacing enabled: requests of the same kind keep a small gap, and a scope the server pushes back on cools down before requests resume."), 4)
+            else
+                self:showTransientInfo(_(
+                    "Request pacing disabled: requests are dispatched without spacing or cooldowns."), 4)
+            end
+        end),
     })
 
     return items
