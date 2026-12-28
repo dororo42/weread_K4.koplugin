@@ -176,30 +176,29 @@ function Downloader:_notifyCompletion(dl, ok, value)
     if not dl or dl.completion_notified then return end
     dl.completion_notified = true
     -- B13: every completion path funnels through here, so the prefetch
-    -- failure streak is booked exactly once per job. Cancellations and
-    -- supersessions do not count as failures; a success (or a manual job,
-    -- which bypasses the guard entirely) resets the streak.
-    if dl.prefetch then
-        local book_id = tostring(dl.book and (dl.book.book_id or dl.book.bookId) or "")
-        if ok then
-            if self._prefetch_fail_book == book_id then
-                self._prefetch_fail_streak = 0
-                self._prefetch_fail_until = nil
-            end
-        elseif not PREFETCH_NON_FAILURE_REASONS[tostring(value or "")] then
-            if self._prefetch_fail_book ~= book_id then
-                self._prefetch_fail_book = book_id
-                self._prefetch_fail_streak = 0
-            end
-            self._prefetch_fail_streak = (self._prefetch_fail_streak or 0) + 1
-            if self._prefetch_fail_streak >= PREFETCH_FAILURE_LIMIT then
-                self._prefetch_fail_until = os.time() + PREFETCH_FAILURE_COOLDOWN_SECONDS
-                logger.warn("prefetch auto-cache paused after consecutive failures:",
-                    "book_id=", book_id,
-                    "streak=", tostring(self._prefetch_fail_streak),
-                    "last_reason=", tostring(value or ""),
-                    "cooldown_seconds=", tostring(PREFETCH_FAILURE_COOLDOWN_SECONDS))
-            end
+    -- failure streak is booked exactly once per job. Only prefetch failures
+    -- increment the streak; cancellations and supersessions do not count, and
+    -- ANY successful job for the same book (manual or prefetch) clears an
+    -- armed cooldown — a manual download succeeding proves the link recovered.
+    local book_id = tostring(dl.book and (dl.book.book_id or dl.book.bookId) or "")
+    if ok then
+        if self._prefetch_fail_book == book_id then
+            self._prefetch_fail_streak = 0
+            self._prefetch_fail_until = nil
+        end
+    elseif dl.prefetch and not PREFETCH_NON_FAILURE_REASONS[tostring(value or "")] then
+        if self._prefetch_fail_book ~= book_id then
+            self._prefetch_fail_book = book_id
+            self._prefetch_fail_streak = 0
+        end
+        self._prefetch_fail_streak = (self._prefetch_fail_streak or 0) + 1
+        if self._prefetch_fail_streak >= PREFETCH_FAILURE_LIMIT then
+            self._prefetch_fail_until = os.time() + PREFETCH_FAILURE_COOLDOWN_SECONDS
+            logger.warn("prefetch auto-cache paused after consecutive failures:",
+                "book_id=", book_id,
+                "streak=", tostring(self._prefetch_fail_streak),
+                "last_reason=", tostring(value or ""),
+                "cooldown_seconds=", tostring(PREFETCH_FAILURE_COOLDOWN_SECONDS))
         end
     end
     if type(dl.on_complete) ~= "function" then return end

@@ -184,7 +184,7 @@ end
 describe("Client:request_follow redirect credential handling", function()
     teardown(__CLEAR)
 
-    it("strips Cookie/Authorization/x-wr headers on a cross-origin redirect", function()
+    it("strips Cookie/Authorization/x-wr/Referer headers on a cross-origin redirect", function()
         script_responses({
             { code = 302, headers = { location = "https://evil.example.com/x" } },
         })
@@ -192,14 +192,20 @@ describe("Client:request_follow redirect credential handling", function()
         client:request_follow({
             url = "https://weread.qq.com/web/a",
             method = "GET",
-            headers = { ["Authorization"] = "Bearer token", ["x-wr-ticket"] = "t" },
+            headers = {
+                ["Authorization"] = "Bearer token",
+                ["x-wr-ticket"] = "t",
+                ["Referer"] = "https://weread.qq.com/web/a",
+            },
         })
         assert.equals(2, #http_requests)
         assert.equals("Bearer token", header(http_requests[1], "Authorization"))
         assert.equals("wr_skey=secret-skey", header(http_requests[1], "Cookie"))
+        assert.equals("https://weread.qq.com/web/a", header(http_requests[1], "Referer"))
         assert.is_nil(header(http_requests[2], "Authorization"))
         assert.is_nil(header(http_requests[2], "Cookie"))
         assert.is_nil(header(http_requests[2], "x-wr-ticket"))
+        assert.is_nil(header(http_requests[2], "Referer"))
     end)
 
     it("keeps the headers on a same-origin redirect", function()
@@ -210,11 +216,15 @@ describe("Client:request_follow redirect credential handling", function()
         client:request_follow({
             url = "https://weread.qq.com/web/a",
             method = "GET",
-            headers = { ["Authorization"] = "Bearer token" },
+            headers = {
+                ["Authorization"] = "Bearer token",
+                ["Referer"] = "https://weread.qq.com/web/a",
+            },
         })
         assert.equals(2, #http_requests)
         assert.equals("Bearer token", header(http_requests[2], "Authorization"))
         assert.equals("wr_skey=secret-skey", header(http_requests[2], "Cookie"))
+        assert.equals("https://weread.qq.com/web/a", header(http_requests[2], "Referer"))
     end)
 
     it("downgrades 303 to GET and drops the body on the next hop", function()

@@ -235,4 +235,40 @@ describe("B13 prefetch failure guard (reMarkable borrow)", function()
         dl:_notifyCompletion(fake_prefetch_job(dl, "B2", function() end), false, "HTTP 500")
         assert.is_nil(dl._prefetch_fail_until)
     end)
+
+    it("clears an armed cooldown when a manual download for the same book succeeds", function()
+        local dl = new_downloader()
+        for _i = 1, 3 do
+            dl:_notifyCompletion(fake_prefetch_job(dl, "B1", function() end), false, "HTTP 500")
+        end
+        assert.is_not_nil(dl._prefetch_fail_until)
+
+        local manual = fake_prefetch_job(dl, "B1", function() end)
+        manual.prefetch = false
+        dl:_notifyCompletion(manual, true, "/tmp/book.epub")
+        assert.is_nil(dl._prefetch_fail_until)
+        assert.equals(0, dl._prefetch_fail_streak)
+
+        local reason
+        pcall(function()
+            dl:start(
+                { book_id = "B1", title = "Book" },
+                { { chapterUid = 42, title = "Chapter" } },
+                "chapter",
+                {
+                    prefetch = true,
+                    on_complete = function(_ok, value) reason = value end,
+                })
+        end)
+        assert.is_not_equal("prefetch_cooling_down", reason)
+    end)
+
+    it("does not add to the prefetch streak when a manual download fails", function()
+        local dl = new_downloader()
+        local manual = fake_prefetch_job(dl, "B1", function() end)
+        manual.prefetch = false
+        dl:_notifyCompletion(manual, false, "HTTP 500")
+        assert.is_nil(dl._prefetch_fail_streak)
+        assert.is_nil(dl._prefetch_fail_until)
+    end)
 end)

@@ -303,7 +303,7 @@ end
 -- The pipeline already fires up to 4 requests per tick; without a backoff a
 -- weak network would keep retrying into a request storm, and failed-request
 -- bursts look more suspicious than success bursts.
--- Ramp: 30s -> 60s -> 120s -> ... capped at 300s. _record_success() resets
+-- Ramp: 30s -> 60s (cap 60s). _record_success() resets
 -- consecutive_failures, so the backoff clears as soon as a report is accepted.
 -- P1-2 (2026-08-26 翻页卡滞修复): cap lowered 300s -> 60s. With the P0-3
 -- retry-chain slimming, a failed tick now costs at most one request, so a
@@ -1504,7 +1504,7 @@ function ReadReport:ensure_context(book_id, force, deadline)
         title = self.current_book_title or book_id,
     }
     -- snapshot the persisted fields before
-    -- building so an unchanged context (the common case for a 30s tick
+    -- building so an unchanged context (the common case for a 60s tick
     -- inside the TTL window) skips the full book-record write + settings
     -- flush that used to run unconditionally on every tick.
     local before = existing and self:_context_snapshot(existing) or nil

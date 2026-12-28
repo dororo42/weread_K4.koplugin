@@ -285,7 +285,7 @@ local function clear_cross_origin_headers(headers)
     for key in pairs(headers or {}) do
         local name = tostring(key):lower()
         if name == "authorization" or name == "cookie" or name == "origin"
-            or name == "x-wr-ticket" or name == "x-wrpa-0"
+            or name == "referer" or name == "x-wr-ticket" or name == "x-wrpa-0"
             or name:sub(1, 5) == "x-wr-" then
             headers[key] = nil
         end
